@@ -52202,7 +52202,7 @@ void main() {
     inp.left = !!keys.KeyA;
     inp.right = !!keys.KeyD;
     inp.walk = !!(keys.ShiftLeft || keys.ShiftRight);
-    inp.crouch = !!keys.KeyC;
+    inp.crouch = !!(keys.KeyC || keys.ControlLeft || keys.ControlRight);
     inp.use = useHeld && (game.phase === "live" || game.phase === "planted");
   }
   var keyboardLockWanted = false;
@@ -52367,10 +52367,7 @@ void main() {
       }
       return;
     }
-    if ((e.ctrlKey || e.metaKey) && GAME_KEY_SET.has(e.code)) {
-      e.preventDefault();
-      return;
-    }
+    if ((e.ctrlKey || e.metaKey) && GAME_KEY_SET.has(e.code)) e.preventDefault();
     if (paused) return;
     if (game.phase === "matchEnd") {
       if (e.code === "Enter" || e.code === "NumpadEnter") {

@@ -80,7 +80,7 @@ function syncMovementInput() {
   inp.left = !!keys.KeyA;
   inp.right = !!keys.KeyD;
   inp.walk = !!(keys.ShiftLeft || keys.ShiftRight);
-  inp.crouch = !!keys.KeyC;
+  inp.crouch = !!(keys.KeyC || keys.ControlLeft || keys.ControlRight);
   inp.use = useHeld && (game.phase === 'live' || game.phase === 'planted');
 }
 
@@ -205,11 +205,9 @@ window.addEventListener('keydown', (e) => {
     return;
   }
   // Never let Ctrl / Meta + a game key (Ctrl+W closes the tab, Ctrl+R
-  // reloads, Ctrl+1-7 switches tabs) reach the browser during a match.
-  if ((e.ctrlKey || e.metaKey) && GAME_KEY_SET.has(e.code)) {
-    e.preventDefault();
-    return;
-  }
+  // reloads, Ctrl+1-7 switches tabs) trigger a browser shortcut during a
+  // match. The key still reaches the game so Ctrl-crouch + W/A/S/D/R/... works.
+  if ((e.ctrlKey || e.metaKey) && GAME_KEY_SET.has(e.code)) e.preventDefault();
   if (paused) return;
   if (game.phase === 'matchEnd') {
     if (e.code === 'Enter' || e.code === 'NumpadEnter') { e.preventDefault(); restartMatch(); }
