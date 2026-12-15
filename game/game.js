@@ -50772,7 +50772,7 @@ void main() {
       this.updatePlayerUse(dt);
       if (this.phase !== "live" && this.phase !== "planted") return;
       const active = this.getPlayerActiveItem();
-      if (inp.fireHeld && active && active.auto) this.tryPlayerFire();
+      if (p.fireHeld && active && active.auto) this.tryPlayerFire();
     }
     updatePlayerUse(dt) {
       const p = this.player;

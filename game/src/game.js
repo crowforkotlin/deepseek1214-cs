@@ -1325,7 +1325,7 @@ export class Game {
 
     // automatic fire
     const active = this.getPlayerActiveItem();
-    if (inp.fireHeld && active && active.auto) this.tryPlayerFire();
+    if (p.fireHeld && active && active.auto) this.tryPlayerFire();
   }
 
   updatePlayerUse(dt) {
