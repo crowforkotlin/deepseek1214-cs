@@ -1,0 +1,14 @@
+import { chromium } from 'playwright-core';
+import os from 'node:os'; import path from 'node:path';
+const browser = await chromium.launch({ executablePath: path.join(os.homedir(), '.cache/ms-playwright/chromium-1243/chrome-linux64/chrome'), headless: true, args: ['--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader','--ignore-gpu-blocklist'] });
+const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
+page.on('pageerror', e => console.log('[pageerror]', String(e).slice(0, 500)));
+await page.goto('http://localhost:8099/', { waitUntil: 'load' });
+await page.addStyleTag({ content: '*{animation-duration:0.001s !important; transition:none !important;}' });
+const frames = async (n = 2) => { await page.evaluate((n) => new Promise(res => { let k = 0; const f = () => { if (++k >= n) res(); else requestAnimationFrame(f); }; requestAnimationFrame(f); }), n); };
+await frames(2); await page.screenshot({ path: 'test/s720-start.png' });
+await page.evaluate(() => { __cs.startNoLock(); const g = __cs.game; g.buyItem(g.player, 'armor'); g.buyItem(g.player, 'viper'); g.buyItem(g.player, 'smoke'); g.openBuyMenu(); g.buyCategory = 6; });
+await frames(2); await page.screenshot({ path: 'test/s720-buy.png' });
+await page.evaluate(() => { const g = __cs.game; g.closeBuyMenu(); g.timer = 0.01; for (let i = 0; i < 4; i++) g.update(0.02); g.hud.bannerTimer = 0; g.hud.el.banner.classList.add('hidden'); __cs.teleport(36, 37, 0, 0); __cs.lookAt(36, 1.3, 28); });
+await frames(2); await page.screenshot({ path: 'test/s720-live.png' });
+await browser.close();

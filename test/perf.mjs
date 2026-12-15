@@ -1,0 +1,20 @@
+import { chromium } from 'playwright-core';
+import os from 'node:os'; import path from 'node:path';
+const browser = await chromium.launch({ executablePath: path.join(os.homedir(), '.cache/ms-playwright/chromium-1243/chrome-linux64/chrome'), headless: true, args: ['--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader','--ignore-gpu-blocklist'] });
+const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+page.on('pageerror', e => console.log('[pageerror]', String(e).slice(0,600)));
+await page.goto('http://localhost:8099/', { waitUntil: 'load' });
+await page.waitForTimeout(500);
+console.log('menu barriers visible:', await page.evaluate(() => __cs.world.barrierGroup.visible));
+const info = await page.evaluate(() => {
+  const r = __cs.renderer; const scene = __cs.camera.parent; const cam = __cs.camera;
+  r.info.autoReset = false; r.info.reset();
+  r.clear(); r.render(scene, cam);
+  const main = { calls: r.info.render.calls, tris: r.info.render.triangles, points: r.info.render.points, lines: r.info.render.lines };
+  r.info.reset(); r.clearDepth(); r.render(__cs.viewmodel.scene, __cs.viewmodel.camera);
+  const vm = { calls: r.info.render.calls, tris: r.info.render.triangles };
+  let meshes = 0; scene.traverse(o => { if (o.isMesh) meshes++; });
+  return { main, vm, meshes, progs: r.info.programs.length, geos: r.info.memory.geometries, textures: r.info.memory.textures };
+});
+console.log(JSON.stringify(info, null, 1));
+await browser.close();

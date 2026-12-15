@@ -1,0 +1,17 @@
+import { chromium } from 'playwright-core';
+import os from 'node:os'; import path from 'node:path';
+const browser = await chromium.launch({ executablePath: path.join(os.homedir(), '.cache/ms-playwright/chromium-1243/chrome-linux64/chrome'), headless: true, args: ['--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader','--ignore-gpu-blocklist'] });
+const page = await browser.newPage({ viewport: { width: 960, height: 600 } });
+const reqs = []; const errs = [];
+page.on('request', r => reqs.push(r.url()));
+page.on('pageerror', e => errs.push(String(e)));
+page.on('console', m => { if (m.type() === 'error') errs.push(m.text()); });
+await page.goto('file:///home/crowf/Downloads/cs/game/index.html', { waitUntil: 'load' });
+await page.waitForTimeout(600);
+await page.evaluate(() => __cs.startNoLock());
+await page.waitForTimeout(500);
+const st = await page.evaluate(() => { __cs.skipBuy(); __cs.simulate(3); return { phase: __cs.game.phase, round: __cs.game.roundNumber, title: document.title }; });
+console.log('file:// state', JSON.stringify(st));
+console.log('requests', reqs.map(u => u.slice(0, 80)));
+console.log('errors', errs);
+await browser.close();

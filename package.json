@@ -1,0 +1,15 @@
+{
+  "name": "dustline-5v5",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "start": "node game/server.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2",
+    "three": "^0.187.0",
+    "playwright-core": "^1.55.0"
+  }
+}

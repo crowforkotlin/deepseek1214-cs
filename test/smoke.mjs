@@ -1,0 +1,16 @@
+import { chromium } from 'playwright-core';
+import os from 'node:os';
+import path from 'node:path';
+const exe = path.join(os.homedir(), '.cache/ms-playwright/chromium-1243/chrome-linux64/chrome');
+const browser = await chromium.launch({ executablePath: exe, headless: true, args: ['--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader','--ignore-gpu-blocklist','--autoplay-policy=no-user-gesture-required'] });
+const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+const errors = [];
+page.on('console', m => { if (m.type() === 'error' || m.type() === 'warning') console.log('[console]', m.type(), m.text()); });
+page.on('pageerror', e => { errors.push(String(e)); console.log('[pageerror]', e.stack || e); });
+await page.goto('http://localhost:8099/', { waitUntil: 'load' });
+await page.waitForTimeout(1500);
+console.log('title:', await page.title());
+console.log('cs keys:', await page.evaluate(() => Object.keys(window.__cs || {})));
+await page.screenshot({ path: 'test/shot-start.png' });
+await browser.close();
+console.log('errors:', errors.length);

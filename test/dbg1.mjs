@@ -1,0 +1,10 @@
+import { chromium } from 'playwright-core';
+import os from 'node:os'; import path from 'node:path';
+const browser = await chromium.launch({ executablePath: path.join(os.homedir(), '.cache/ms-playwright/chromium-1243/chrome-linux64/chrome'), headless: true, args: ['--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader','--ignore-gpu-blocklist'] });
+const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
+page.on('pageerror', e => console.log('[pageerror]', String(e).slice(0,300)));
+await page.goto('http://localhost:8099/', { waitUntil: 'load' });
+await page.evaluate(() => __cs.startNoLock());
+await page.waitForTimeout(300);
+console.log(await page.evaluate(() => __cs.game.bots.map(b => ({ n: b.name, t: b.team, side: b.ai.side, site: b.ai.attackSite, planter: b.ai.isPlanter, plantSpot: b.ai.plantSpot, escort: b.ai.escortSpot, post: b.ai.defendPost, goal: b.ai.goal }))));
+await browser.close();
