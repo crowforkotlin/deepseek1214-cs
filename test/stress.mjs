@@ -1,10 +1,7 @@
-import { chromium } from 'playwright-core';
-import os from 'node:os'; import path from 'node:path';
-const browser = await chromium.launch({ executablePath: path.join(os.homedir(), '.cache/ms-playwright/chromium-1243/chrome-linux64/chrome'), headless: true, args: ['--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader','--ignore-gpu-blocklist'] });
-const page = await browser.newPage({ viewport: { width: 800, height: 500 } });
-page.on('pageerror', e => console.log('[pageerror]', String(e).slice(0,900)));
-await page.goto('http://localhost:8099/', { waitUntil: 'load' });
-await page.evaluate(() => __cs.startNoLock());
+import { launchBrowser, startServer, openGame } from './harness.mjs';
+const server = await startServer();
+const browser = await launchBrowser();
+const { page } = await openGame(browser, server.url);
 const res = await page.evaluate((matches) => {
   const g = __cs.game; const realHud = g.hud; g.hud = null;
   const stats = { rounds: 0, reasons: {}, plants: 0, plantSites: {A:0,B:0}, halves: 0, matches: 0, errors: [], roundDurations: [], noPlantRounds: [], stuckEvents: 0, botBuys: {rifle:0, smg:0, sniper:0, shotgun:0, deagle:0, pistol:0}, maxRoundTime: 0 };
@@ -26,6 +23,13 @@ const res = await page.evaluate((matches) => {
         }
       }
       if (g.phase === 'planted' && !plantedThisRound) { plantedThisRound = true; stats.plants++; stats.plantSites[g.bomb.site]++; }
+      if (g.phase === 'live' && g.timer < 0.25 && !stats._snap) {
+        // snapshot right before time runs out (catches state at the end)
+        {
+          stats._snap = true;
+          stats.snap = { m: mi, r: g.roundNumber, atk: g.bots.filter(b => b.alive && g.sideOf(b.team) === 'attack').map(b => ({ n: b.name, st: b.ai.state, pl: b.ai.isPlanter, x: +b.x.toFixed(1), z: +b.z.toFixed(1), gx: +b.ai.goal.x.toFixed(1), gz: +b.ai.goal.z.toFixed(1), pi: b.ai.pathIdx, plen: b.ai.path.length, ro: b.ai.routeIdx, rlen: b.ai.route.length, vis: b.ai.visibleTargetId, tid: b.ai.targetId, lsa: +(g.time-b.ai.lastSeenTime).toFixed(1), hp: Math.round(b.hp), ret: +b.ai.retreatTimer.toFixed(1), esc: +b.ai.escapeTimer.toFixed(1), blind: +b.ai.blindTimer.toFixed(1), reload: b.ai.reloading, stuck: +b.ai.stuckTimer.toFixed(1), planting: b.ai.planting, defusing: b.ai.defusing, isDef: b.ai.isBotDefuser })) };
+        }
+      }
       if (g.phase === 'roundEnd' && g.roundEndTimer < 4.25) {
         const s = g.roundEndInfo;
         stats.rounds++; stats.reasons[s.reason] = (stats.reasons[s.reason]||0)+1;
@@ -35,7 +39,7 @@ const res = await page.evaluate((matches) => {
         // next round will start; reset markers when phase becomes buy
       }
       if (g.phase === 'buy' && lastPhase !== 'buy') {
-        roundStart = g.time; plantedThisRound = false;
+        roundStart = g.time; plantedThisRound = false; stats._snap = false;
         // log bot buys at end of buy
       }
       if (g.phase === 'live' && lastPhase === 'buy') {
@@ -51,7 +55,7 @@ const res = await page.evaluate((matches) => {
             const key = b.id; const prev = alivePos.get(key);
             if (prev && g.time - prev.t > 4 && Math.hypot(b.x - prev.x, b.z - prev.z) < 0.2 && b.ai.state === 'advance' && !b.ai.planting && !b.ai.defusing && !b.ai.visibleTargetId && (g.time - b.ai.lastSeenTime) > 2.5 && b.ai.goal && Math.hypot(b.ai.goal.x-b.x, b.ai.goal.z-b.z) > 2.5) {
               stats.stuckEvents++;
-              if (stats.errors.length < 10) stats.errors.push(`stuck? ${b.name} r${g.roundNumber} phase=${g.phase} @${b.x.toFixed(1)},${b.z.toFixed(1)} goal ${b.ai.goal.x.toFixed(1)},${b.ai.goal.z.toFixed(1)} path=${b.ai.pathIdx}/${b.ai.path.length} route=${b.ai.routeIdx}/${b.ai.route.length} side=${b.ai.side} isPlant=${b.ai.isPlanter} defuser=${b.ai.isBotDefuser} inFire=${g.isPointInFire(b.x,b.z)} stuckT=${b.ai.stuckTimer.toFixed(2)}`);
+              if (stats.errors.length < 10) stats.errors.push(`stuck? ${b.name} r${g.roundNumber} phase=${g.phase} @${b.x.toFixed(1)},${b.z.toFixed(1)} goal ${b.ai.goal.x.toFixed(1)},${b.ai.goal.z.toFixed(1)} path=${b.ai.pathIdx}/${b.ai.path.length} route=${b.ai.routeIdx}/${b.ai.route.length} side=${b.ai.side} isPlant=${b.ai.isPlanter} defuser=${b.ai.isBotDefuser} inFire=${g.isPointInFire(b.x,b.z)} stuckT=${b.ai.stuckTimer.toFixed(2)} state=${b.ai.state} esc=${b.ai.escapeTimer.toFixed(2)} ret=${b.ai.retreatTimer.toFixed(2)} retPrev=${b.ai.retreatPrevState} vis=${b.ai.visibleTargetId} tgt=${b.ai.targetId} lsa=${(g.time-b.ai.lastSeenTime).toFixed(1)} plant=${b.ai.planting} def=${b.ai.defusing} hp=${Math.round(b.hp)} rel=${b.ai.reloading} blind=${b.ai.blindTimer.toFixed(1)} speed=${b.speed.toFixed(2)} goalD=${b.ai.goal?Math.hypot(b.ai.goal.x-b.x,b.ai.goal.z-b.z).toFixed(1):'-'}`);
               prev.t = g.time; prev.x = b.x; prev.z = b.z;
             } else if (!prev || g.time - prev.t > 4) alivePos.set(key, {x:b.x,z:b.z,t:g.time});
           }
@@ -67,5 +71,5 @@ const res = await page.evaluate((matches) => {
   stats.medianDuration = d[Math.floor(d.length/2)]; stats.maxDuration = d[d.length-1];
   return stats;
 }, 14);
-console.log(JSON.stringify({rounds:res.rounds,reasons:res.reasons,plants:res.plants,plantSites:res.plantSites,median:res.medianDuration,max:res.maxDuration,stuck:res.stuckEvents,buys:res.botBuys,noPlant:res.noPlantRounds.length,botFailTimeouts:res.botFailTimeouts||0,wallViolations:res.wallViolations||0,nan:res.nan||0,errs:res.errors.slice(0,6),timeouts:res.timeoutDetails}, null, 1));
-await browser.close();
+console.log(JSON.stringify({rounds:res.rounds,reasons:res.reasons,plants:res.plants,plantSites:res.plantSites,median:res.medianDuration,max:res.maxDuration,stuck:res.stuckEvents,buys:res.botBuys,noPlant:res.noPlantRounds.length,botFailTimeouts:res.botFailTimeouts||0,wallViolations:res.wallViolations||0,nan:res.nan||0,errs:res.errors.slice(0,6),timeouts:res.timeoutDetails,snap:res.snap}, null, 1));
+await browser.close(); server.stop();

@@ -56,7 +56,7 @@ let useHeld = false;
 // Lock API so browser shortcuts such as Ctrl+W / Ctrl+R / Ctrl+1-7 are
 // delivered to the game instead of closing or reloading the tab.
 const GAME_KEY_CODES = [
-  'KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyC', 'KeyR', 'KeyE', 'KeyQ', 'KeyB', 'KeyM',
+  'KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyC', 'KeyR', 'KeyE', 'KeyQ', 'KeyB', 'KeyM', 'KeyZ',
   'ShiftLeft', 'ShiftRight', 'Space', 'Tab', 'Enter', 'NumpadEnter', 'ArrowLeft', 'ArrowRight',
   'Digit1', 'Digit2', 'Digit3', 'Digit4', 'Digit5', 'Digit6', 'Digit7',
 ];
@@ -126,7 +126,7 @@ function requestGameDisplay() {
 }
 function pauseGame() {
   if (paused) return;
-  paused = true; clearInputs(); hud.showPause(true);
+  paused = true; clearInputs(); hud.setScoreboardVisible(false); hud.showPause(true);
   appEl.classList.add('paused');
   if (document.pointerLockElement) { try { document.exitPointerLock(); } catch (e) { /* ignore */ } }
 }
@@ -222,11 +222,17 @@ window.addEventListener('keydown', (e) => {
     else if (e.code === 'KeyQ' || e.code === 'ArrowLeft') { game.buyMenuMove(-1); }
     else if (e.code === 'KeyE' || e.code === 'ArrowRight' || e.code === 'Tab') { game.buyMenuMove(1); }
     else if (/^Digit[1-9]$/.test(e.code)) { game.buyMenuSelect(parseInt(e.code.slice(5), 10)); }
+    else if (e.code === 'KeyZ') { game.refundLastBuy(); }
     else if (e.code === 'Escape') { game.closeBuyMenu(); }
     e.preventDefault();
     return;
   }
 
+  if (e.code === 'Tab') {
+    // Hold Tab to show the live tactical scoreboard.
+    if (game.phase === 'live' || game.phase === 'planted' || game.phase === 'buy') hud.setScoreboardVisible(true);
+    return;
+  }
   if (e.code === 'KeyB') { if (game.phase === 'buy') game.toggleBuyMenu(); e.preventDefault(); return; }
   if (e.code === 'KeyM') { audio.setMuted(!audio.muted); return; }
   if (e.code === 'KeyR') { if (game.canPlayerAct()) game.startPlayerReload(); return; }
@@ -257,6 +263,7 @@ window.addEventListener('keydown', (e) => {
 });
 window.addEventListener('keyup', (e) => {
   keys[e.code] = false;
+  if (e.code === 'Tab') hud.setScoreboardVisible(false);
   if (e.code === 'KeyE') {
     useHeld = false;
     const inp = game.player.input;
@@ -297,6 +304,7 @@ window.addEventListener('mouseup', (e) => {
 });
 window.addEventListener('blur', () => {
   clearInputs();
+  hud.setScoreboardVisible(false);
 });
 
 // ------------------------------------------------------------------ resize
@@ -494,6 +502,8 @@ window.__cs = {
     p.pitch = Math.atan2(y - eyeY, Math.hypot(dx, dz));
   },
   startRound: () => game.startRound(),
+  setSeed(seed) { return game.setSeed(seed); },
+  setDifficulty(id) { return game.setDifficulty(id); },
   state() {
     const g = game, p = g.player;
     return {
@@ -501,6 +511,7 @@ window.__cs = {
       scores: { ...g.scores }, timer: Math.round(g.timer * 100) / 100,
       buyMenuOpen: g.buyMenuOpen, money: p.money, hp: p.hp, armor: p.armor, alive: p.alive,
       primary: p.primary, pistol: p.pistol, nades: { ...p.nades }, kit: p.kit,
+      difficulty: g.difficulty, seed: g.seed,
       aliveBlue: g.aliveCount('blue'), aliveRed: g.aliveCount('red'),
       bomb: { planted: g.bomb.planted, site: g.bomb.site, timer: g.bomb.timer, defuseProgress: g.bomb.defuseProgress, defuserId: g.bomb.defuserId },
       bots: g.bots.map(b => ({ id: b.id, name: b.name, team: b.team, alive: b.alive, hp: b.hp, money: b.money, x: b.x, z: b.z, primary: b.primary, kit: b.kit, state: b.ai ? b.ai.state : null, goal: b.ai ? b.ai.goal : null })),

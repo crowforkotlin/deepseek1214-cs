@@ -3,9 +3,18 @@
 // ---------------------------------------------------------------------------
 import {
   WEAPONS, GRENADES, GRENADE_ORDER, EQUIPMENT, BUY_CATEGORIES, WEAPON_CLASSES,
-  TEAMS, DIFFICULTY, SCORE_TO_WIN, PLANT_TIME, HALF_ROUNDS, fmtMoney, fmtTime, otherSide,
+  TEAMS, SCORE_TO_WIN, PLANT_TIME, HALF_ROUNDS, fmtMoney, fmtTime, otherSide,
+  DEFUSE_RANGE, DIFFICULTY_PRESETS,
 } from './config.js';
 import * as Map from './map.js';
+
+// Small DOM helper: builds an element with optional class / text content.
+function el(tag, cls, text) {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text !== undefined && text !== null) n.textContent = String(text);
+  return n;
+}
 
 const $ = (id) => document.getElementById(id);
 
@@ -28,6 +37,8 @@ export class HUD {
       'round-score-blue', 'round-score-red', 'round-income-total', 'round-income-list',
       'round-income-note', 'round-countdown',
       'match-title', 'match-reason', 'match-stats', 'btn-restart',
+      'round-mvp', 'round-achievements', 'match-scoreboard', 'match-mvp', 'diff-buttons',
+      'scoreboard-overlay', 'live-scoreboard', 'diff-desc',
     ];
     for (const id of ids) this.el[id] = $(id);
     this.el.ammoRow = this.el['ammo-mag'].parentElement;
@@ -60,6 +71,71 @@ export class HUD {
     this._cache = new globalThis.Map();
     this._radarAcc = 1;
     this.el.killfeed.innerHTML = '';
+    // Live scoreboard (held Tab) refresh throttle.
+    this._sbAcc = 0;
+    this._sbVisible = false;
+    this._sbSig = '';
+    this._initDifficultyButtons();
+  }
+
+  // Difficulty selector on the start screen (recruit / veteran / elite).
+  _initDifficultyButtons() {
+    const wrap = this.el['diff-buttons'];
+    if (!wrap) return;
+    const render = () => {
+      const cur = this.game.difficulty;
+      for (const btn of wrap.querySelectorAll('.diff-btn')) {
+        const on = btn.dataset.diff === cur;
+        btn.classList.toggle('active', on);
+        btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+      }
+      const d = DIFFICULTY_PRESETS[cur] || DIFFICULTY_PRESETS.veteran;
+      if (this.el['diff-desc']) this.el['diff-desc'].textContent = d.desc;
+    };
+    wrap.addEventListener('click', (e) => {
+      const btn = e.target && e.target.closest ? e.target.closest('.diff-btn') : null;
+      if (!btn) return;
+      this.game.setDifficulty(btn.dataset.diff);
+      this.game.audio?.uiClick();
+      render();
+    });
+    this._renderDifficulty = render;
+    render();
+  }
+
+  // Show / hide the live tactical scoreboard (Tab held).
+  setScoreboardVisible(v) {
+    if (this._sbVisible === !!v) return;
+    this._sbVisible = !!v;
+    if (this.el['scoreboard-overlay']) this.el['scoreboard-overlay'].classList.toggle('hidden', !this._sbVisible);
+    if (this._sbVisible) this._sbAcc = 1; // force refresh on next update
+  }
+  _renderLiveScoreboard() {
+    const box = this.el['live-scoreboard'];
+    if (!box) return;
+    const rows = this.game.getScoreboard();
+    const sig = rows.map(r => `${r.id}:${r.kills}:${r.deaths}:${r.score}:${r.mvps}`).join('|');
+    if (sig === this._sbSig) return;
+    this._sbSig = sig;
+    box.innerHTML = '';
+    const head = el('div', 'sb-row sb-head');
+    for (const [txt, cls] of [['玩家', 'sb-name'], ['队伍', 'sb-team'], ['击杀', 'sb-num'], ['阵亡', 'sb-num'], ['爆头', 'sb-num'], ['伤害', 'sb-num'], ['命中率', 'sb-num'], ['MVP', 'sb-num'], ['评分', 'sb-num']]) {
+      head.appendChild(el('span', cls, txt));
+    }
+    box.appendChild(head);
+    for (const row of rows) {
+      const r = el('div', 'sb-row' + (row.isPlayer ? ' me' : ''));
+      r.appendChild(el('span', 'sb-name ' + row.team, row.name));
+      r.appendChild(el('span', 'sb-team', row.team === 'blue' ? '蓝' : '红'));
+      r.appendChild(el('span', 'sb-num', row.kills));
+      r.appendChild(el('span', 'sb-num', row.deaths));
+      r.appendChild(el('span', 'sb-num', row.headshots));
+      r.appendChild(el('span', 'sb-num', row.damageDealt));
+      r.appendChild(el('span', 'sb-num', `${row.accuracy}%`));
+      r.appendChild(el('span', 'sb-num', row.mvps));
+      r.appendChild(el('span', 'sb-num sb-score', row.score));
+      box.appendChild(r);
+    }
   }
 
   mapX(x) { return this.rox + x * this.mapS; }
@@ -204,6 +280,18 @@ export class HUD {
       const r = mk('kf-reward', `+$${entry.reward}`); r.style.cssText = 'color:#ffb454;font:700 11px var(--mono);margin-left:2px;';
       el.appendChild(r);
     }
+    if (entry.firstBlood) {
+      const fb = mk('kf-tag firstblood', '首杀');
+      el.appendChild(fb);
+    }
+    if (entry.multikillLabel) {
+      const mk2 = mk('kf-tag multikill', entry.multikillLabel);
+      el.appendChild(mk2);
+    }
+    if (entry.ace) {
+      const ac = mk('kf-tag ace', 'ACE');
+      el.appendChild(ac);
+    }
     const feed = this.el.killfeed;
     feed.prepend(el);
     while (feed.children.length > 6) feed.removeChild(feed.lastChild);
@@ -268,6 +356,30 @@ export class HUD {
       const b = document.createElement('span'); b.textContent = `+${fmtMoney(summary.killReward)}`;
       row.append(a, b); list.appendChild(row);
     }
+    // Round achievements (multi-kill / clutch / first blood / ace).
+    const ach = this.el['round-achievements'];
+    if (ach) {
+      ach.innerHTML = '';
+      const tags = [];
+      if (summary.firstBlood) tags.push('首杀');
+      if (summary.playerStats && summary.playerStats.multiBest >= 2) {
+        const lbl = summary.playerStats.multiBest >= 3 ? `${summary.playerStats.multiBest} 杀` : '双杀';
+        tags.push(lbl);
+      }
+      if (summary.playerClutch) tags.push('残局翻盘 CLUTCH');
+      if (summary.playerStats && summary.playerStats.headshots >= 2) tags.push(`爆头 ×${summary.playerStats.headshots}`);
+      if (tags.length) {
+        for (const t of tags) ach.appendChild(el('span', 'ach-tag', t));
+        ach.classList.remove('hidden');
+      } else ach.classList.add('hidden');
+    }
+    const mvpEl = this.el['round-mvp'];
+    if (mvpEl) {
+      if (summary.mvp) {
+        mvpEl.textContent = `本回合 MVP · ${summary.mvp.name}（${summary.mvp.kills} 击杀 · ${summary.mvp.damage} 伤害）`;
+        mvpEl.classList.remove('hidden');
+      } else mvpEl.classList.add('hidden');
+    }
     this.el['round-income-total'].textContent = `+${fmtMoney(summary.totalIncome)}`;
     const note = this.el['round-income-note'];
     if (summary.matchOver) {
@@ -295,14 +407,57 @@ export class HUD {
     const stats = this.el['match-stats'];
     stats.innerHTML = '';
     const mk = (v, l) => { const d = document.createElement('div'); d.className = 'mstat'; const b = document.createElement('b'); b.textContent = v; const s = document.createElement('span'); s.textContent = l; d.append(b, s); return d; };
+    const ps = info.playerStats;
     stats.append(mk(String(info.scoreBlue), '海隼特勤得分'), mk(String(info.scoreRed), '赤砂佣兵得分'), mk(String(info.playerKills), '你的击杀'), mk(String(info.playerDeaths), '你的阵亡'), mk(`${info.scoreToWin}`, '获胜分数'), mk(String(info.roundsPlayed), '进行回合'));
+    if (ps) {
+      stats.append(
+        mk(`${ps.accuracy}%`, '命中率'),
+        mk(`${ps.headshots}`, '爆头击杀'),
+        mk(String(ps.plants), '安放炸弹'),
+        mk(String(ps.defuses), '拆除炸弹'),
+        mk(String(ps.clutches), '残局翻盘'),
+        mk(String(ps.mvps), '回合 MVP'),
+      );
+    }
+    const mvpEl = this.el['match-mvp'];
+    if (mvpEl) {
+      if (info.mvp) {
+        mvpEl.textContent = `全场 MVP · ${info.mvp.name}（${info.mvp.kills} 击杀 / ${info.mvp.deaths} 阵亡 · 评分 ${info.mvp.score}）`;
+        mvpEl.classList.remove('hidden');
+      } else mvpEl.classList.add('hidden');
+    }
+    // Scoreboard table (top 10, player row highlighted).
+    const sbEl = this.el['match-scoreboard'];
+    if (sbEl && Array.isArray(info.scoreboard)) {
+      sbEl.innerHTML = '';
+      const head = el('div', 'sb-row sb-head');
+      for (const [txt, cls] of [['玩家', 'sb-name'], ['队伍', 'sb-team'], ['击杀', 'sb-num'], ['阵亡', 'sb-num'], ['爆头', 'sb-num'], ['伤害', 'sb-num'], ['命中率', 'sb-num'], ['MVP', 'sb-num'], ['评分', 'sb-num']]) {
+        head.appendChild(el('span', cls, txt));
+      }
+      sbEl.appendChild(head);
+      for (const row of info.scoreboard.slice(0, 10)) {
+        const r = el('div', 'sb-row' + (row.isPlayer ? ' me' : ''));
+        r.appendChild(el('span', 'sb-name ' + row.team, row.name));
+        r.appendChild(el('span', 'sb-team', row.team === 'blue' ? '蓝' : '红'));
+        r.appendChild(el('span', 'sb-num', row.kills));
+        r.appendChild(el('span', 'sb-num', row.deaths));
+        r.appendChild(el('span', 'sb-num', row.headshots));
+        r.appendChild(el('span', 'sb-num', row.damageDealt));
+        r.appendChild(el('span', 'sb-num', `${row.accuracy}%`));
+        r.appendChild(el('span', 'sb-num', row.mvps));
+        r.appendChild(el('span', 'sb-num sb-score', row.score));
+        sbEl.appendChild(r);
+      }
+      sbEl.classList.remove('hidden');
+    }
   }
 
   // ---------------------------------------------------------------- buy menu
   _buySig() {
     const g = this.game, p = g.player;
     const n = p.nades || {};
-    return [g.buyCategory, p.money, p.primary, p.pistol, p.armor >= 100, p.kit, n.he, n.flash, n.smoke, n.molotov, g.sideOf('blue'), g.roundNumber].join('|');
+    const lp = p._lastPurchase;
+    return [g.buyCategory, p.money, p.primary, p.pistol, p.armor >= 100, p.kit, n.he, n.flash, n.smoke, n.molotov, g.sideOf('blue'), g.roundNumber, lp ? lp.kind + lp.id : ''].join('|');
   }
 
   _statDots(v, max) {
@@ -362,9 +517,11 @@ export class HUD {
     });
     this.el['buy-items'].innerHTML = items;
     const side = g.sideOf('blue');
-    this.el['buy-note'].textContent = side === 'defend'
+    const lp = p._lastPurchase;
+    const refundHint = lp ? ` · Z 撤销上一笔购买（+${fmtMoney(lp.price)}）` : '';
+    this.el['buy-note'].textContent = (side === 'defend'
       ? '防守方：可购买拆弹器，拆弹时间 10 秒 → 5 秒'
-      : '进攻方：不可购买拆弹器 · 队伍共享爆破目标，任意进攻方成员可下包';
+      : '进攻方：不可购买拆弹器 · 队伍共享爆破目标，任意进攻方成员可下包') + refundHint;
   }
 
   updateBuyMenu() {
@@ -569,6 +726,12 @@ export class HUD {
     // buy menu
     this.updateBuyMenu();
 
+    // live scoreboard (held Tab): refresh at most 5 Hz
+    if (this._sbVisible) {
+      this._sbAcc += dt;
+      if (this._sbAcc >= 0.2) { this._sbAcc = 0; this._renderLiveScoreboard(); }
+    }
+
     // round overlay countdown
     if (g.phase === 'roundEnd') {
       this.el['round-countdown'].textContent = Math.max(0, g.roundEndTimer).toFixed(1);
@@ -683,7 +846,7 @@ export class HUD {
           if (site) { showUse = true; useText = `按住 E 安放炸弹（${PLANT_TIME} 秒 · ${site} 点）`; }
         } else if (g.phase === 'planted' && side === 'defend') {
           const dB = Math.hypot(p.x - b.x, p.z - b.z);
-          if (dB <= 2.1) {
+          if (dB <= DEFUSE_RANGE) {
             showUse = true; useDefuse = true;
             useText = p.kit ? '按住 E 拆除炸弹（拆弹器 5 秒）' : '按住 E 拆除炸弹（徒手 10 秒 · 无拆弹器）';
           }

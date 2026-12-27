@@ -101,6 +101,13 @@
     </div>
     <div id="spectate-bar" class="hidden"></div>
     <div id="hint-bar" class="hidden"></div>
+    <div id="scoreboard-overlay" class="hidden">
+      <div class="sb-card">
+        <div class="sb-title">对局计分板 <span>TACTICAL SCOREBOARD</span></div>
+        <div id="live-scoreboard"></div>
+        <div class="sb-foot">松开 Tab 关闭</div>
+      </div>
+    </div>
     <div id="banner" class="hidden">
       <div id="banner-kicker"></div>
       <div id="banner-title"></div>
@@ -151,6 +158,8 @@
       <div class="income-box">
         <div class="income-head"><span>本回合结算</span><span id="round-income-total">+$0</span></div>
         <div id="round-income-list"></div>
+        <div id="round-achievements"></div>
+        <div id="round-mvp"></div>
         <div id="round-income-note"></div>
       </div>
       <div class="result-foot" id="round-continue">按 E / 空格 继续 · <span id="round-countdown">5.0</span> 秒后自动开始</div>
@@ -164,6 +173,8 @@
       <div class="result-title" id="match-title">行动胜利</div>
       <div class="result-reason" id="match-reason">海隼特勤 5 : 0 赤砂佣兵</div>
       <div class="match-stats" id="match-stats"></div>
+      <div id="match-mvp"></div>
+      <div id="match-scoreboard"></div>
       <button id="btn-restart" class="btn-primary">再来一局 · Enter</button>
     </div>
   </div>
@@ -197,6 +208,15 @@
         <div class="start-actions">
           <button id="btn-start" class="btn-primary">进入战斗</button>
           <span class="start-note">点击后进入全屏并锁定鼠标 · Esc 暂停 · 建议佩戴耳机</span>
+        </div>
+        <div class="diff-row" id="diff-row">
+          <span class="diff-label">难度 <em>DIFFICULTY</em></span>
+          <div class="diff-buttons" id="diff-buttons">
+            <button type="button" class="diff-btn" data-diff="recruit">新兵</button>
+            <button type="button" class="diff-btn active" data-diff="veteran">老兵</button>
+            <button type="button" class="diff-btn" data-diff="elite">精英</button>
+          </div>
+          <span class="diff-desc" id="diff-desc">标准 5v5 对抗强度，Bot 公平但不会手下留情。</span>
         </div>
       </div>
       <div class="start-right">

@@ -5,7 +5,9 @@
   "type": "module",
   "scripts": {
     "build": "node scripts/build.mjs",
-    "start": "node game/server.mjs"
+    "start": "node game/server.mjs",
+    "test": "node test/unit.mjs && node test/logic.mjs && node test/features.mjs && node test/ui.mjs && node test/input.mjs",
+    "test:stress": "node test/stress.mjs"
   },
   "devDependencies": {
     "esbuild": "^0.28.2",

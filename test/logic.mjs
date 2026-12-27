@@ -1,11 +1,7 @@
-import { chromium } from 'playwright-core';
-import os from 'node:os'; import path from 'node:path';
-const browser = await chromium.launch({ executablePath: path.join(os.homedir(), '.cache/ms-playwright/chromium-1243/chrome-linux64/chrome'), headless: true, args: ['--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader','--ignore-gpu-blocklist'] });
-const page = await browser.newPage({ viewport: { width: 800, height: 500 } });
-const errors = [];
-page.on('pageerror', e => { errors.push(String(e)); console.log('[pageerror]', String(e).slice(0, 800)); });
-await page.goto('http://localhost:8099/', { waitUntil: 'load' });
-await page.evaluate(() => __cs.startNoLock());
+import { launchBrowser, startServer, openGame, report } from './harness.mjs';
+const server = await startServer();
+const browser = await launchBrowser();
+const { page, errors } = await openGame(browser, server.url);
 const results = await page.evaluate(() => {
   const g = __cs.game; const realHud = g.hud; g.hud = null; const realBots = g.bots.slice();
   const R = [];
@@ -254,8 +250,6 @@ const results = await page.evaluate(() => {
   g.hud = realHud;
   return R;
 });
-let pass = 0, fail = 0;
-for (const r of results) { if (r.pass) pass++; else { fail++; } console.log(`${r.pass ? 'PASS' : 'FAIL'}  ${r.name}${r.detail ? '  [' + r.detail + ']' : ''}`); }
-console.log(`\n${pass} passed, ${fail} failed; pageErrors=${errors.length}`);
-await browser.close();
-process.exit(fail || errors.length ? 1 : 0);
+report(results, errors);
+await browser.close(); server.stop();
+process.exit(results.some(r => !r.pass) || errors.length ? 1 : 0);

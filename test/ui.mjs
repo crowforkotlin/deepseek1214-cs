@@ -1,6 +1,6 @@
-import { chromium } from 'playwright-core';
-import os from 'node:os'; import path from 'node:path';
-const browser = await chromium.launch({ executablePath: path.join(os.homedir(), '.cache/ms-playwright/chromium-1243/chrome-linux64/chrome'), headless: true, args: ['--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader','--ignore-gpu-blocklist','--autoplay-policy=no-user-gesture-required'] });
+import { launchBrowser, startServer } from './harness.mjs';
+const server = await startServer();
+const browser = await launchBrowser();
 const page = await browser.newPage({ viewport: { width: 960, height: 600 } });
 const errors = [];
 page.on('pageerror', e => { errors.push(String(e)); console.log('[pageerror]', String(e).slice(0, 700)); });
@@ -10,7 +10,7 @@ const ok = (name, cond, detail = '') => { results.push({ name, pass: !!cond, det
 const wait = (ms) => page.waitForTimeout(ms);
 const frames = async (n = 2) => { await page.evaluate((n) => new Promise(res => { let k = 0; const f = () => { if (++k >= n) res(); else requestAnimationFrame(f); }; requestAnimationFrame(f); }), n); };
 
-await page.goto('http://localhost:8099/', { waitUntil: 'load' });
+await page.goto(server.url, { waitUntil: 'load' });
 await page.addStyleTag({ content: '*{animation-duration:0.001s !important; animation-delay:0s !important; transition:none !important;}' });
 await wait(400);
 ok('start overlay visible at load', await page.isVisible('#start-overlay'));
@@ -156,5 +156,5 @@ ok('M toggles audio mute', await page.evaluate(() => __cs.game.audio.muted === t
 
 const fail = results.filter(r => !r.pass).length;
 console.log(`\n${results.length - fail} passed, ${fail} failed; pageErrors=${errors.length}`);
-await browser.close();
+await browser.close(); server.stop();
 process.exit(fail || errors.length ? 1 : 0);

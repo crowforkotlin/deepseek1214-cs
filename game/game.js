@@ -44137,6 +44137,16 @@ void main() {
   var DEFUSE_KIT_TIME = 5;
   var SCORE_TO_WIN = 5;
   var HALF_ROUNDS = 4;
+  var DEFUSE_RANGE = 1.65;
+  var TEAM_SIZE = 5;
+  var MULTIKILL_WINDOW = 4;
+  var MULTIKILL_LABELS = Object.freeze({
+    2: "\u53CC\u6740",
+    3: "\u4E09\u6740",
+    4: "\u56DB\u6740",
+    5: "\u4E94\u6740"
+  });
+  var ACE_KILLS = TEAM_SIZE;
   var ECONOMY = {
     START_MONEY: 800,
     MAX_MONEY: 16e3,
@@ -44504,6 +44514,48 @@ void main() {
     fireBurstMin: 3,
     fireBurstMax: 4
   };
+  var DIFFICULTY_PRESETS = Object.freeze({
+    recruit: {
+      id: "recruit",
+      name: "\u65B0\u5175",
+      en: "RECRUIT",
+      desc: "Bot \u53CD\u5E94\u66F4\u6162\u3001\u7784\u51C6\u66F4\u6296\uFF0C\u9002\u5408\u719F\u6089\u5730\u56FE\u4E0E\u64CD\u4F5C\u3002",
+      reactionMul: 1.35,
+      aimErrMul: 1.3,
+      turnMul: 0.85,
+      settleMul: 1.25,
+      burstMul: 1.15,
+      nadeChance: 0.55
+    },
+    veteran: {
+      id: "veteran",
+      name: "\u8001\u5175",
+      en: "VETERAN",
+      desc: "\u6807\u51C6 5v5 \u5BF9\u6297\u5F3A\u5EA6\uFF0CBot \u516C\u5E73\u4F46\u4E0D\u4F1A\u624B\u4E0B\u7559\u60C5\u3002",
+      reactionMul: 1,
+      aimErrMul: 1,
+      turnMul: 1,
+      settleMul: 1,
+      burstMul: 1,
+      nadeChance: 0.8
+    },
+    elite: {
+      id: "elite",
+      name: "\u7CBE\u82F1",
+      en: "ELITE",
+      desc: "Bot \u53CD\u5E94\u66F4\u5FEB\u3001\u70B9\u5C04\u66F4\u77ED\u66F4\u51C6\uFF0C\u4F1A\u9891\u7E41\u4F7F\u7528\u6295\u63B7\u7269\u3002",
+      reactionMul: 0.78,
+      aimErrMul: 0.78,
+      turnMul: 1.15,
+      settleMul: 0.8,
+      burstMul: 0.85,
+      nadeChance: 1
+    }
+  });
+  var DIFFICULTY_ORDER = Object.freeze(["recruit", "veteran", "elite"]);
+  function difficultyPreset(id) {
+    return DIFFICULTY_PRESETS[id] || DIFFICULTY_PRESETS.veteran;
+  }
   function fmtMoney(n) {
     return "$" + Math.max(0, Math.round(n)).toLocaleString("en-US");
   }
@@ -44547,6 +44599,7 @@ void main() {
     idx: () => idx,
     inGrid: () => inGrid,
     inSpawnBounds: () => inSpawnBounds,
+    invalidateGridCache: () => invalidateGridCache,
     isBlockedForMove: () => isBlockedForMove,
     isSolidCell: () => isSolidCell,
     losClear: () => losClear,
@@ -44755,18 +44808,23 @@ void main() {
     return "\u8FDE\u63A5\u901A\u9053";
   }
   function collidesCircle(x, z, r) {
+    if (!Number.isFinite(x) || !Number.isFinite(z) || !(r > 0)) return true;
+    refreshLuts();
     const cx0 = Math.floor((x - r) / CELL), cx1 = Math.floor((x + r) / CELL);
     const cz0 = Math.floor((z - r) / CELL), cz1 = Math.floor((z + r) / CELL);
+    if (cx0 < 0 || cz0 < 0 || cx1 >= COLS || cz1 >= ROWS) return true;
+    const r2 = r * r;
     for (let cz = cz0; cz <= cz1; cz++) {
+      const rowBase = cz * COLS;
+      const zmin = cz * CELL, zmax = zmin + CELL;
+      const qz = z < zmin ? zmin : z > zmax ? zmax : z;
+      const dz = z - qz, dz2 = dz * dz;
       for (let cx = cx0; cx <= cx1; cx++) {
-        if (!isSolidCell(cx, cz)) continue;
-        if (!inGrid(cx, cz)) return true;
+        if (!_solidLut[rowBase + cx]) continue;
         const xmin = cx * CELL, xmax = xmin + CELL;
-        const zmin = cz * CELL, zmax = zmin + CELL;
         const qx = x < xmin ? xmin : x > xmax ? xmax : x;
-        const qz = z < zmin ? zmin : z > zmax ? zmax : z;
-        const dx = x - qx, dz = z - qz;
-        if (dx * dx + dz * dz < r * r) return true;
+        const dx = x - qx;
+        if (dx * dx + dz2 < r2) return true;
       }
     }
     return false;
@@ -44800,7 +44858,30 @@ void main() {
     const b = SPAWN_BOUNDS[side];
     return x >= b.x0 - margin && x <= b.x1 + margin && z >= b.z0 - margin && z <= b.z1 + margin;
   }
+  var _solidLut = null;
+  var _heightLut = null;
+  function refreshLuts() {
+    if (_solidLut) return;
+    _solidLut = new Uint8Array(COLS * ROWS);
+    _heightLut = new Float32Array(COLS * ROWS);
+    for (let i = 0; i < COLS * ROWS; i++) {
+      const t = grid[i];
+      _solidLut[i] = t === T.FLOOR ? 0 : 1;
+      _heightLut[i] = HEIGHT_BY_TYPE[t] ?? 0;
+    }
+  }
+  function invalidateGridCache() {
+    _solidLut = null;
+    _heightLut = null;
+  }
   function raycastWorld(ox, oy, oz, dx, dy, dz, maxDist = 160) {
+    if (!Number.isFinite(ox + oy + oz + dx + dy + dz + maxDist)) {
+      return { hit: false, t: 0, x: 0, y: 0, z: 0, nx: 0, ny: 0, nz: 0, type: -1, kind: "none" };
+    }
+    if (dx * dx + dy * dy + dz * dz < 1e-12 || maxDist <= 0) {
+      return { hit: false, t: 0, x: ox, y: oy, z: oz, nx: 0, ny: 0, nz: 0, type: -1, kind: "none" };
+    }
+    refreshLuts();
     let cx = Math.floor(ox / CELL), cz = Math.floor(oz / CELL);
     const stepX = dx > 0 ? 1 : dx < 0 ? -1 : 0;
     const stepZ = dz > 0 ? 1 : dz < 0 ? -1 : 0;
@@ -44815,8 +44896,8 @@ void main() {
     } else if (oy < 0) {
       return { hit: true, t: 0, x: ox, y: 0, z: oz, nx: 0, ny: 1, nz: 0, type: -1, kind: "floor" };
     }
-    let type0 = cellTypeAt(cx, cz);
-    if (type0 !== T.FLOOR && oy <= cellHeight(type0)) {
+    const type0 = cellTypeAt(cx, cz);
+    if (type0 !== T.FLOOR && oy <= HEIGHT_BY_TYPE[type0]) {
       best = { hit: true, t: 0, x: ox, y: oy, z: oz, nx: -Math.sign(dx), ny: 0, nz: -Math.sign(dz), type: type0, kind: "wall" };
     }
     for (let iter = 0; iter < 512; iter++) {
@@ -44844,9 +44925,10 @@ void main() {
       if (!inGrid(cx, cz)) {
         return { hit: true, t, x: ox + dx * t, y: oy + dy * t, z: oz + dz * t, nx, ny: 0, nz, type: T.WALL, kind: "wall" };
       }
-      const type = grid[idx(cx, cz)];
-      if (type === T.FLOOR) continue;
-      const h = cellHeight(type);
+      const ci = idx(cx, cz);
+      if (!_solidLut[ci]) continue;
+      const h = _heightLut[ci];
+      const type = grid[ci];
       const yAt = oy + dy * t;
       if (yAt <= h) {
         return { hit: true, t, x: ox + dx * t, y: yAt, z: oz + dz * t, nx, ny: 0, nz, type, kind: "wall" };
@@ -44876,10 +44958,14 @@ void main() {
   function walkableLine(x0, z0, x1, z1, r = 0.44) {
     const dx = x1 - x0, dz = z1 - z0;
     const dist = Math.hypot(dx, dz);
+    if (dist < 1e-6) return !collidesCircle(x0, z0, r);
     const steps = Math.max(1, Math.ceil(dist / 0.25));
+    const sx = dx / steps, sz = dz / steps;
+    let x = x0, z = z0;
     for (let i = 0; i <= steps; i++) {
-      const t = i / steps;
-      if (collidesCircle(x0 + dx * t, z0 + dz * t, r)) return false;
+      if (collidesCircle(x, z, r)) return false;
+      x += sx;
+      z += sz;
     }
     return true;
   }
@@ -44893,6 +44979,52 @@ void main() {
     [-1, 1, Math.SQRT2],
     [-1, -1, Math.SQRT2]
   ];
+  var MinHeap = class {
+    constructor(cap) {
+      this.a = new Int32Array(cap);
+      this.size = 0;
+    }
+    clear() {
+      this.size = 0;
+    }
+    push(v, f) {
+      if (this.size >= this.a.length) {
+        const next = new Int32Array(this.a.length * 2);
+        next.set(this.a);
+        this.a = next;
+      }
+      let i = this.size++;
+      while (i > 0) {
+        const p = i - 1 >> 1;
+        if (f[this.a[p]] <= f[v]) break;
+        this.a[i] = this.a[p];
+        i = p;
+      }
+      this.a[i] = v;
+    }
+    pop(f) {
+      const top = this.a[0];
+      const last2 = this.a[--this.size];
+      if (this.size > 0) {
+        let i = 0;
+        for (; ; ) {
+          let c = i * 2 + 1;
+          if (c >= this.size) break;
+          if (c + 1 < this.size && f[this.a[c + 1]] < f[this.a[c]]) c++;
+          if (f[last2] <= f[this.a[c]]) break;
+          this.a[i] = this.a[c];
+          i = c;
+        }
+        this.a[i] = last2;
+      }
+      return top;
+    }
+  };
+  var _heap = new MinHeap(COLS * ROWS * 2);
+  var _gScore = new Float32Array(COLS * ROWS);
+  var _fScore = new Float32Array(COLS * ROWS);
+  var _came = new Int32Array(COLS * ROWS);
+  var _closed = new Uint8Array(COLS * ROWS);
   function nearestWalkableCell(cx, cz, maxRing = 8) {
     cx = Math.max(0, Math.min(COLS - 1, Math.round(cx)));
     cz = Math.max(0, Math.min(ROWS - 1, Math.round(cz)));
@@ -44927,37 +45059,34 @@ void main() {
     const gc = cellOf(gx, gz);
     const gCell = nearestWalkableCell(gc.cx, gc.cz, 8);
     if (!sCell || !gCell) return [];
+    refreshLuts();
     const startI = idx(sCell.cx, sCell.cz), goalI = idx(gCell.cx, gCell.cz);
     if (startI === goalI) {
-      const p = cellCenter(gCell.cx, gCell.cz);
-      return [{ x: gx, z: gz }].filter((p2) => walkableLine(sx, sz, p2.x, p2.z, radius));
+      return walkableLine(sx, sz, gx, gz, radius) ? [{ x: gx, z: gz }] : [];
     }
-    const open = [startI];
-    const gScore = new Float32Array(COLS * ROWS).fill(Infinity);
-    const fScore = new Float32Array(COLS * ROWS).fill(Infinity);
-    const came = new Int32Array(COLS * ROWS).fill(-1);
-    const closed = new Uint8Array(COLS * ROWS);
-    gScore[startI] = 0;
+    _heap.clear();
+    _gScore.fill(Infinity);
+    _fScore.fill(Infinity);
+    _came.fill(-1);
+    _closed.fill(0);
+    _gScore[startI] = 0;
     const gx0 = gCell.cx, gz0 = gCell.cz;
     const h = (i2) => {
       const x = i2 % COLS, z = i2 / COLS | 0;
       const ax = Math.abs(x - gx0), az = Math.abs(z - gz0);
       return Math.max(ax, az) + (Math.SQRT2 - 1) * Math.min(ax, az);
     };
-    fScore[startI] = h(startI);
+    _fScore[startI] = h(startI);
+    _heap.push(startI, _fScore);
     let found = false;
-    while (open.length) {
-      let bi = 0;
-      for (let i2 = 1; i2 < open.length; i2++) if (fScore[open[i2]] < fScore[open[bi]]) bi = i2;
-      const cur2 = open[bi];
-      open[bi] = open[open.length - 1];
-      open.pop();
+    while (_heap.size > 0) {
+      const cur2 = _heap.pop(_fScore);
+      if (_closed[cur2]) continue;
       if (cur2 === goalI) {
         found = true;
         break;
       }
-      if (closed[cur2]) continue;
-      closed[cur2] = 1;
+      _closed[cur2] = 1;
       const cx = cur2 % COLS, cz = cur2 / COLS | 0;
       for (const [dx, dz, cost] of NEIGHBORS) {
         const nx = cx + dx, nz = cz + dz;
@@ -44966,24 +45095,25 @@ void main() {
           if (isSolidCell(cx + dx, cz) || isSolidCell(cx, cz + dz)) continue;
         }
         const ni = idx(nx, nz);
-        if (closed[ni]) continue;
-        const tentative = gScore[cur2] + cost;
-        if (tentative < gScore[ni] - 1e-6) {
-          came[ni] = cur2;
-          gScore[ni] = tentative;
-          fScore[ni] = tentative + h(ni);
-          open.push(ni);
+        if (_closed[ni]) continue;
+        const tentative = _gScore[cur2] + cost;
+        if (tentative < _gScore[ni] - 1e-6) {
+          _came[ni] = cur2;
+          _gScore[ni] = tentative;
+          _fScore[ni] = tentative + h(ni);
+          _heap.push(ni, _fScore);
         }
       }
     }
     if (!found) return [];
     const cells = [];
     let cur = goalI;
-    while (cur !== startI) {
+    let guard = 0;
+    while (cur !== startI && cur !== -1 && guard++ <= COLS * ROWS) {
       cells.push(cur);
-      cur = came[cur];
-      if (cur === -1) return [];
+      cur = _came[cur];
     }
+    if (cur !== startI) return [];
     cells.reverse();
     const raw = cells.map((i2) => cellCenter(i2 % COLS, i2 / COLS | 0));
     const goalExact = !collidesCircle(gx, gz, radius) ? { x: gx, z: gz } : null;
@@ -47794,6 +47924,10 @@ void main() {
   };
 
   // game/src/bots.js
+  function presetOf(game2) {
+    return game2 && typeof game2.getDifficulty === "function" && game2.getDifficulty() || null;
+  }
+  var DEFAULT_PRESET = { reactionMul: 1, aimErrMul: 1, turnMul: 1, settleMul: 1, burstMul: 1, nadeChance: 0.8 };
   var DEFEND_FLEX = { x: 35, z: 15, yaw: Math.PI, name: "\u4E2D\u8DEF" };
   var ATTACK_ROUTES = {
     A: [
@@ -47901,7 +48035,13 @@ void main() {
       scanPhase: Math.random() * 10,
       speed: 0,
       postArrived: false,
-      escapeTimer: 0
+      escapeTimer: 0,
+      retreatTimer: 0,
+      retreatCooldown: 0,
+      retreatFrom: null,
+      retreatSpot: null,
+      retreatPrevGoal: null,
+      retreatPrevState: "advance"
     };
     bot.ai = ai;
     bot.yaw = SPAWN_BOUNDS[side].yaw;
@@ -48253,6 +48393,79 @@ void main() {
   function botLookDir(bot) {
     return { x: -Math.sin(bot.yaw), z: -Math.cos(bot.yaw) };
   }
+  function steerAlongPath(bot, game2, dt) {
+    const ai = bot.ai;
+    if (!ai.goal) return null;
+    ai.repathTimer -= dt;
+    while (ai.pathIdx < ai.path.length) {
+      const wp2 = ai.path[ai.pathIdx];
+      if (Math.hypot(wp2.x - bot.x, wp2.z - bot.z) < 0.55) {
+        ai.pathIdx++;
+        continue;
+      }
+      break;
+    }
+    if (ai.pathIdx >= ai.path.length) {
+      const dGoal = distTo(bot, ai.goal.x, ai.goal.z);
+      if (dGoal <= 0.9) return null;
+      if (ai.repathTimer <= 0) {
+        ai.path = findPath(bot.x, bot.z, ai.goal.x, ai.goal.z, CHAR_RADIUS);
+        ai.pathIdx = 0;
+        ai.repathTimer = 0.6;
+      }
+      if (ai.pathIdx >= ai.path.length) return null;
+    }
+    const wp = ai.path[ai.pathIdx];
+    const dx = wp.x - bot.x, dz = wp.z - bot.z;
+    const d = Math.hypot(dx, dz);
+    if (d < 1e-4) return null;
+    return { x: dx / d, z: dz / d };
+  }
+  function isCoveredFrom(x, z, ex, ez) {
+    const dx = x - ex, dz = z - ez;
+    const len = Math.hypot(dx, dz);
+    if (len < 1.5) return false;
+    const r = raycastWorld(ex, 1.45, ez, dx / len, 0, dz / len, len);
+    return r.hit && r.t < len - 0.25;
+  }
+  function pickCoverStrafeSide(bot, target) {
+    const dx = target.x - bot.x, dz = target.z - bot.z;
+    const d = Math.hypot(dx, dz) || 1;
+    const px2 = -dz / d, pz2 = dx / d;
+    const probe = 2.6;
+    const rx = bot.x + px2 * probe, rz = bot.z + pz2 * probe;
+    const lx = bot.x - px2 * probe, lz = bot.z - pz2 * probe;
+    const rightCovered = !collidesCircle(rx, rz, CHAR_RADIUS) && isCoveredFrom(rx, rz, target.x, target.z);
+    const leftCovered = !collidesCircle(lx, lz, CHAR_RADIUS) && isCoveredFrom(lx, lz, target.x, target.z);
+    if (rightCovered && !leftCovered) return 1;
+    if (leftCovered && !rightCovered) return -1;
+    return 0;
+  }
+  function findRetreatSpot(bot, game2, threatX, threatZ) {
+    let best = null, bestScore = -Infinity;
+    for (let k = 0; k < 12; k++) {
+      const ang = k / 12 * Math.PI * 2 + bot.seed * 0.7;
+      for (const dist of [2.6, 4.2]) {
+        const x = bot.x + Math.cos(ang) * dist;
+        const z = bot.z + Math.sin(ang) * dist;
+        if (collidesCircle(x, z, CHAR_RADIUS + 0.05)) continue;
+        if (game2.isPointInFire && game2.isPointInFire(x, z)) continue;
+        const dx = threatX - x, dz = threatZ - z;
+        const len = Math.hypot(dx, dz);
+        if (len < 2) continue;
+        const hit = raycastWorld(x, 1.2, z, dx / len, 0, dz / len, len);
+        const covered = hit.hit && hit.t < len - 0.4;
+        if (!covered) continue;
+        const away = (x - bot.x) * (bot.x - threatX) + (z - bot.z) * (bot.z - threatZ);
+        const score = -dist * 0.6 + away * 0.05;
+        if (score > bestScore) {
+          bestScore = score;
+          best = { x, z };
+        }
+      }
+    }
+    return best;
+  }
   function updatePerception(bot, game2, dt) {
     const ai = bot.ai;
     ai.blindTimer = Math.max(0, ai.blindTimer - dt);
@@ -48283,11 +48496,12 @@ void main() {
     if (best) {
       if (ai.visibleTargetId !== best.id) {
         ai.visibleTargetId = best.id;
+        const preset = presetOf(game2) || DEFAULT_PRESET;
         ai.reactionDelay = (DIFFICULTY.reactionMin + Math.random() * (DIFFICULTY.reactionMax - DIFFICULTY.reactionMin)) * (bot.reactionMul || 1);
         ai.reactionTimer = ai.reactionDelay;
         ai.settleT = 0;
         ai.burstLeft = 0;
-        ai.burstCooldown = 0.32 + Math.random() * 0.3;
+        ai.burstCooldown = (0.32 + Math.random() * 0.3) * preset.settleMul;
         ai.noisePhase = Math.random() * 20;
         ai.trackId = null;
       }
@@ -48326,7 +48540,8 @@ void main() {
     const dist = Math.hypot(dx, dz);
     const trueYaw = Math.atan2(-dx, -dz);
     const truePitch = Math.atan2(ai.trackY - 1.5, Math.max(0.4, dist));
-    let amp = DIFFICULTY.aimErrorSettle + (DIFFICULTY.aimErrorStart - DIFFICULTY.aimErrorSettle) * Math.exp(-DIFFICULTY.aimErrorDecay * ai.settleT);
+    const preset = presetOf(game2) || DEFAULT_PRESET;
+    let amp = DIFFICULTY.aimErrorSettle + (DIFFICULTY.aimErrorStart - DIFFICULTY.aimErrorSettle) * Math.exp(-DIFFICULTY.aimErrorDecay * ai.settleT * preset.settleMul);
     const weapon = botGun(bot);
     if (weapon.cls === "sniper") amp *= 0.55;
     amp *= bot.aimErrMul || 1;
@@ -48393,6 +48608,8 @@ void main() {
     const tx = ai.lastSeen.x, tz = ai.lastSeen.z;
     const owned = ["flash", "he", "molotov", "smoke"].filter((n) => (bot.nades?.[n] || 0) > 0);
     if (!owned.length) return;
+    const preset = presetOf(game2) || DEFAULT_PRESET;
+    if (Math.random() > preset.nadeChance) return;
     let allyNear = false;
     for (const a of game2.allAgents) {
       if (a === bot || !a.alive || a.team !== bot.team) continue;
@@ -48401,6 +48618,8 @@ void main() {
         break;
       }
     }
+    const inFireAtTarget = game2.activeFires && game2.activeFires.some((f) => Math.hypot(f.x - tx, f.z - tz) < f.radius + 1);
+    const smokeUseful = !inFireAtTarget && (ai.side === "defend" || game2.phase === "planted" || d >= 12);
     let type = null;
     for (const n of owned) {
       if (n === "flash" && !allyNear && d >= 7 && d <= 18) {
@@ -48415,7 +48634,7 @@ void main() {
         type = n;
         break;
       }
-      if (n === "smoke" && d >= 9 && d <= 26 && (ai.side === "defend" || game2.phase === "planted")) {
+      if (n === "smoke" && smokeUseful && d >= 9 && d <= 26) {
         type = n;
         break;
       }
@@ -48433,7 +48652,7 @@ void main() {
     const vy = (0.08 - oy + 0.5 * g * T2 * T2) / T2;
     game2.throwGrenade(bot, type, { x: ox, y: oy, z: oz }, { x: vx, y: vy, z: vz });
     bot.nades[type]--;
-    ai.nadeCooldown = 6.5 + Math.random() * 5;
+    ai.nadeCooldown = (6.5 + Math.random() * 5) / Math.max(0.6, preset.nadeChance);
   }
   var _dir = { x: 0, y: 0, z: 0 };
   function updateBot(bot, game2, dt) {
@@ -48478,6 +48697,8 @@ void main() {
     const target = ai.visibleTargetId ? game2.getAgent(ai.visibleTargetId) : null;
     const hasVisible = !!(target && target.alive);
     const targetRecent = !!(ai.targetId && game2.time - ai.lastSeenTime < 4.5);
+    const targetDist = hasVisible ? Math.hypot(target.x - bot.x, target.z - bot.z) : Infinity;
+    const threatNear = hasVisible && targetDist < 14 || game2.time - ai.hurtAt < 0.6 && ai.hurtFrom && Math.hypot(ai.hurtFrom.x - bot.x, ai.hurtFrom.z - bot.z) < 22;
     if (game2.phase === "planted" && !ai.bombReacted) {
       reactToBomb(bot, game2);
     }
@@ -48534,7 +48755,7 @@ void main() {
       const b = game2.bomb;
       const dBomb = distTo(bot, b.x, b.z);
       if (ai.defusing) {
-        if (hasVisible || dBomb > 1.9) {
+        if (threatNear || dBomb > 1.9) {
           game2.cancelDefuse(bot);
           ai.defusing = false;
         } else {
@@ -48549,7 +48770,7 @@ void main() {
           }
           return;
         }
-      } else if (dBomb <= 1.4 && !hasVisible) {
+      } else if (dBomb <= 1.4 && !threatNear) {
         if (game2.startDefuse(bot)) {
           ai.defusing = true;
           bot.speed = 0;
@@ -48565,7 +48786,7 @@ void main() {
     }
     if (game2.phase === "live" && ai.side === "attack" && ai.isPlanter) {
       if (ai.planting) {
-        if (hasVisible) {
+        if (threatNear) {
           ai.planting = false;
           ai.plantTimer = 0;
         } else {
@@ -48588,7 +48809,7 @@ void main() {
           model.update(dt, { x: bot.x, z: bot.z, yaw: bot.yaw, pitch: bot.pitch, speed: 0, planting: true });
           return;
         }
-      } else if (!hasVisible && distTo(bot, ai.plantSpot.x, ai.plantSpot.z) <= 1.25 && siteAt(bot.x, bot.z)) {
+      } else if (!threatNear && siteAt(bot.x, bot.z) && distTo(bot, ai.plantSpot.x, ai.plantSpot.z) <= 1.25) {
         ai.planting = true;
         ai.plantTimer = 0;
         bot.speed = 0;
@@ -48597,9 +48818,10 @@ void main() {
         return;
       }
     }
-    if (hasVisible && target) {
+    const farTargetWhileAdvancing = hasVisible && target && ai.side === "attack" && ai.state === "advance" && (targetDist > 24 || ai.isPlanter && game2.phase === "live" && targetDist > 14);
+    if (hasVisible && target && !farTargetWhileAdvancing) {
       const aimInfo = updateAimAtTarget(bot, game2, target, dt);
-      let speed = 0, mdx = 0, mdz = 0;
+      let speed = 0;
       const dx = target.x - bot.x, dz = target.z - bot.z;
       const d = Math.max(0.01, Math.hypot(dx, dz));
       const ux = dx / d, uz = dz / d;
@@ -48609,8 +48831,10 @@ void main() {
       ai.strafeTimer -= dt;
       if (ai.strafeTimer <= 0) {
         ai.strafeTimer = 0.45 + Math.random() * 0.75;
+        const wantSide = pickCoverStrafeSide(bot, target);
         const r = Math.random();
-        ai.strafeDir = r < 0.42 ? 1 : r < 0.84 ? -1 : 0;
+        if (wantSide !== 0 && r < 0.62) ai.strafeDir = wantSide;
+        else ai.strafeDir = r < 0.42 ? 1 : r < 0.84 ? -1 : 0;
       }
       const reloading = ai.reloading;
       if (cls === "sniper" && !reloading && d > 10 && d < 52) {
@@ -48630,13 +48854,23 @@ void main() {
         }
         fx += px2 * strafe * 0.95;
         fz += pz2 * strafe * 0.95;
+        let pushing = false;
+        const mustPush = ai.side === "attack" ? ai.isPlanter && game2.phase === "live" && distTo(bot, ai.plantSpot.x, ai.plantSpot.z) > 1.25 || ai.state === "advance" && ai.goal && (d > wantMax * 0.7 || ai.isPlanter && game2.phase === "live") : game2.phase === "planted" && ai.isBotDefuser && d > 6;
+        if (mustPush) {
+          if (!ai.goal && ai.plantSpot) ai.goal = { x: ai.plantSpot.x, z: ai.plantSpot.z };
+          const steer = steerAlongPath(bot, game2, dt);
+          if (steer) {
+            fx += steer.x * 1.15;
+            fz += steer.z * 1.15;
+            pushing = true;
+          }
+        }
         const fl = Math.hypot(fx, fz);
         if (fl > 0.05) {
           fx /= fl;
           fz /= fl;
-          const spd = (reloading ? 3.6 : cls === "pistol" ? 3.4 : 2.9) * weapon.moveSpeed;
+          const spd = (reloading ? 3.6 : cls === "pistol" ? 3.4 : 2.9) * weapon.moveSpeed * (pushing ? 1.25 : 1);
           const step = spd * dt;
-          const oldX = bot.x, oldZ = bot.z;
           const moved = moveWithSeparation(bot, game2, fx, fz, spd, dt);
           if (moved < step * 0.3) ai.strafeDir = -ai.strafeDir || 1;
           bot.speed = moved;
@@ -48648,6 +48882,7 @@ void main() {
       model.update(dt, { x: bot.x, z: bot.z, yaw: bot.yaw, pitch: bot.pitch, speed: bot.speed });
       return;
     }
+    const hpFrac = bot.hp / 100;
     if (!ai.reloading && (ammo.mag <= 0 || ammo.mag < Math.ceil(weapon.mag * 0.25) && !targetRecent)) {
       tryReload(bot, game2);
     }
@@ -48658,6 +48893,45 @@ void main() {
       aimAtPoint(bot, ai.lastSeen.x, 1.15, ai.lastSeen.z, dt);
     } else if (ai.heardPos && game2.time - ai.heardTime < 1.6) {
       aimAtPoint(bot, ai.heardPos.x, 1.3, ai.heardPos.z, dt, 0.8);
+    }
+    ai.retreatCooldown = Math.max(0, ai.retreatCooldown - dt);
+    if (hpFrac < 0.32 && ai.blindTimer <= 0 && ai.retreatTimer <= 0 && ai.retreatCooldown <= 0 && !ai.planting && !ai.defusing && (game2.phase === "live" || game2.phase === "planted")) {
+      if (ai.hurtFrom && game2.time - ai.hurtAt < 3) {
+        const cover2 = findRetreatSpot(bot, game2, ai.hurtFrom.x, ai.hurtFrom.z);
+        if (cover2) {
+          ai.retreatTimer = 3;
+          ai.retreatFrom = { x: ai.hurtFrom.x, z: ai.hurtFrom.z };
+          ai.retreatSpot = cover2;
+          ai.retreatPrevGoal = ai.goal ? { ...ai.goal } : null;
+          ai.retreatPrevState = ai.state;
+          setGoal(bot, game2, cover2.x, cover2.z, "retreat");
+        }
+      }
+    }
+    if (ai.retreatTimer > 0) {
+      ai.retreatTimer -= dt;
+      if (ai.state === "retreat") {
+        followPath(bot, game2, dt, DIFFICULTY.moveSpeed * weapon.moveSpeed * 1.05);
+        const spot = ai.retreatSpot;
+        if (spot && distTo(bot, spot.x, spot.z) <= 0.8) {
+          ai.retreatTimer = Math.min(ai.retreatTimer, 1.2);
+        }
+        if (ai.retreatTimer <= 0) {
+          ai.retreatTimer = 0;
+          ai.retreatCooldown = 5;
+          ai.state = ai.retreatPrevState || "advance";
+          if (ai.retreatPrevGoal) {
+            setGoal(bot, game2, ai.retreatPrevGoal.x, ai.retreatPrevGoal.z, ai.state);
+          } else {
+            ai.state = "advance";
+          }
+        }
+        simBotTimersExtras(bot, game2, dt);
+        model.update(dt, { x: bot.x, z: bot.z, yaw: bot.yaw, pitch: bot.pitch, speed: bot.speed });
+        return;
+      }
+      ai.retreatTimer = 0;
+      ai.retreatCooldown = 5;
     }
     const g = ai.goal;
     const dGoal = g ? distTo(bot, g.x, g.z) : 0;
@@ -48774,7 +49048,8 @@ void main() {
     ai.burstLeft--;
     if (ai.burstLeft <= 0) {
       ai.aimKick *= 0.55;
-      ai.burstCooldown = weapon.auto ? 0.36 + Math.random() * 0.4 : cls === "sniper" ? 0.35 + Math.random() * 0.45 : 0.3 + Math.random() * 0.4;
+      const preset = presetOf(game2) || DEFAULT_PRESET;
+      ai.burstCooldown = (weapon.auto ? 0.36 + Math.random() * 0.4 : cls === "sniper" ? 0.35 + Math.random() * 0.45 : 0.3 + Math.random() * 0.4) * preset.burstMul;
     }
     ai.aimKick = Math.min(0.022, ai.aimKick + (cls === "sniper" ? 3e-3 : weapon.auto ? 15e-4 : 35e-4));
   }
@@ -49222,6 +49497,103 @@ void main() {
     }
   };
 
+  // game/src/rng.js
+  var UINT32 = 4294967296;
+  function hashSeed(input) {
+    const str = String(input ?? "");
+    let h = 2166136261;
+    for (let i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return h >>> 0;
+  }
+  function makeRng(seed) {
+    let state = (typeof seed === "number" ? seed : hashSeed(seed)) >>> 0;
+    const next = () => {
+      state = state + 1831565813 >>> 0;
+      let t = state;
+      t = Math.imul(t ^ t >>> 15, t | 1);
+      t ^= t + Math.imul(t ^ t >>> 7, t | 61);
+      return ((t ^ t >>> 14) >>> 0) / UINT32;
+    };
+    next.range = (min, max) => min + next() * (max - min);
+    next.int = (min, max) => Math.floor(min + next() * (max - min + 1));
+    next.pick = (arr) => arr[Math.floor(next() * arr.length)];
+    next.state = () => state;
+    return next;
+  }
+  function installSeededRandom(seed) {
+    const original = Math.random;
+    const rng2 = makeRng(seed);
+    Math.random = rng2;
+    return {
+      seed: typeof seed === "number" ? seed >>> 0 : hashSeed(seed),
+      rng: rng2,
+      restore() {
+        if (Math.random === rng2) Math.random = original;
+      }
+    };
+  }
+
+  // game/src/scoring.js
+  var MULTIKILL_WINDOW_DEFAULT = 4;
+  function chainLength(times, now, window2 = MULTIKILL_WINDOW_DEFAULT) {
+    if (!Array.isArray(times) || !times.length) return 0;
+    let n = 0;
+    for (let i = times.length - 1; i >= 0; i--) {
+      if (now - times[i] > window2) break;
+      n++;
+    }
+    return n;
+  }
+  function pruneKillTimes(times, now, window2 = MULTIKILL_WINDOW_DEFAULT) {
+    if (!Array.isArray(times) || !times.length) return [];
+    let start = 0;
+    while (start < times.length && now - times[start] > window2) start++;
+    return times.slice(start);
+  }
+  function mvpScore(agent, { reason = "elimination", extraAgent = null, bomb = null } = {}) {
+    if (!agent) return -Infinity;
+    let score = (agent.roundKills || 0) * 2 + (agent.roundDamage || 0) / 100;
+    if (reason === "defuse" && extraAgent === agent) score += 3;
+    if (bomb && bomb.planterId === agent.id) {
+      if (reason === "explosion") score += 2;
+      else if (reason === "elimination" && bomb.planted) score += 1.5;
+    }
+    if (agent.alive) score += 0.5;
+    return score;
+  }
+  function pickMvp(agents, winnerTeam, opts = {}) {
+    let best = null, bestScore = -Infinity;
+    for (const a of agents) {
+      if (a.team !== winnerTeam) continue;
+      const s = mvpScore(a, opts);
+      if (s > bestScore) {
+        bestScore = s;
+        best = a;
+      }
+    }
+    return best;
+  }
+  function isClutch({ playerTeam, winnerTeam, playerAlive, armed }) {
+    return playerTeam === "blue" && winnerTeam === playerTeam && !!playerAlive && !!armed;
+  }
+  function impactScore(stats) {
+    if (!stats) return 0;
+    return Math.round(
+      (stats.kills || 0) * 2 + (stats.damageDealt || 0) / 100 + (stats.firstBloods || 0) * 0.5 + (stats.clutches || 0) * 2 + (stats.aces || 0) * 2 + (stats.plants || 0) + (stats.defuses || 0) + (stats.mvps || 0)
+    );
+  }
+  function kdRatio(kills, deaths) {
+    const k = Math.max(0, kills || 0), d = Math.max(0, deaths || 0);
+    return d > 0 ? Math.round(k / d * 100) / 100 : k;
+  }
+  function accuracyPct(hits, shots) {
+    const s = Math.max(0, shots || 0), h = Math.max(0, Math.min(s, hits || 0));
+    return s > 0 ? Math.round(h / s * 1e3) / 10 : 0;
+  }
+
   // game/src/game.js
   var SOUND_KEY = {
     p9: "pistol",
@@ -49313,9 +49685,7 @@ void main() {
       point: { x: ox + dx * bestT, y: oy + dy * bestT, z: oz + dz * bestT }
     };
   }
-  var _nadeCache = null;
-  function nadeRes() {
-    if (_nadeCache) return _nadeCache;
+  var _nadeCache = (() => {
     const cache = {
       sphere: new SphereGeometry(0.085, 12, 9),
       cyl: new CylinderGeometry(0.07, 0.07, 0.22, 10),
@@ -49330,11 +49700,10 @@ void main() {
         cap: new MeshStandardMaterial({ color: 10133672, roughness: 0.35, metalness: 0.7 })
       };
     }
-    _nadeCache = cache;
     return cache;
-  }
+  })();
   function makeGrenadeMesh(type) {
-    const R = nadeRes();
+    const R = _nadeCache;
     const m2 = R.mats[type] || R.mats.he;
     const g = new Group();
     if (type === "molotov") {
@@ -49382,6 +49751,11 @@ void main() {
       this.lastRoundSummary = null;
       this.matchEndInfo = null;
       this.timeScale = 1;
+      this.difficulty = "veteran";
+      this._seedHandle = null;
+      this.seed = null;
+      this.roundHistory = [];
+      this._roundTrack = this._blankRoundTrack();
       this.allAgents = [];
       this.agentById = {};
       this.bots = [];
@@ -49392,8 +49766,48 @@ void main() {
       this.buyMenuOpen = false;
       this.buyCategory = 2;
       this.buyNotice = null;
+      this.buyPhaseEnded = false;
       this._createAgents();
       this.initForMenu();
+    }
+    _blankRoundTrack() {
+      return {
+        multiBest: 0,
+        // best multi-kill chain by the player this round
+        playerKills: 0,
+        // kills by the player this round
+        playerDeaths: 0,
+        // deaths of the player this round
+        playerDamage: 0,
+        // damage dealt by the player this round
+        playerHeadshots: 0,
+        playerShots: 0,
+        playerHits: 0
+      };
+    }
+    // ---------------------------------------------------------------- difficulty / seed
+    setDifficulty(id) {
+      this.difficulty = DIFFICULTY_PRESETS[id] ? id : "veteran";
+      for (const b of this.bots) this._applyDifficultyToBot(b);
+      return this.getDifficulty();
+    }
+    getDifficulty() {
+      return difficultyPreset(this.difficulty);
+    }
+    // Deterministic random stream for the whole match. Pass null/undefined to
+    // return to Math.random. Returns the active seed (or null).
+    setSeed(seed) {
+      if (this._seedHandle) {
+        this._seedHandle.restore();
+        this._seedHandle = null;
+      }
+      if (seed === null || seed === void 0 || seed === "") {
+        this.seed = null;
+        return null;
+      }
+      this._seedHandle = installSeededRandom(seed);
+      this.seed = this._seedHandle.seed;
+      return this.seed;
     }
     _blankBomb() {
       return {
@@ -49411,9 +49825,32 @@ void main() {
         defuserName: null,
         planterName: null,
         planterTeam: null,
+        planterId: null,
         exploded: false,
         defused: false,
         plantedAt: 0
+      };
+    }
+    _blankStats() {
+      return {
+        kills: 0,
+        deaths: 0,
+        headshots: 0,
+        damageDealt: 0,
+        damageTaken: 0,
+        shotsFired: 0,
+        shotsHit: 0,
+        plants: 0,
+        defuses: 0,
+        roundWins: 0,
+        roundLosses: 0,
+        firstBloods: 0,
+        clutches: 0,
+        aces: 0,
+        multiKills: 0,
+        mvps: 0,
+        moneyEarned: 0,
+        killsByWeapon: {}
       };
     }
     _baseAgent() {
@@ -49439,8 +49876,18 @@ void main() {
         yaw: 0,
         pitch: 0,
         vx: 0,
-        vz: 0
+        vz: 0,
+        stats: this._blankStats()
       };
+    }
+    // Per-bot personality values derived from the active RNG stream so seeded
+    // matches are reproducible. Called at creation and at every match start.
+    _rollBotPersonality(b, isAlly, idx2, team) {
+      b.seed = Math.random() * 10;
+      b.reactionMul = isAlly ? 0.82 + Math.random() * 0.18 : 1.05 + Math.random() * 0.25;
+      b.aimErrMul = isAlly ? 0.85 + Math.random() * 0.15 : 1.08 + Math.random() * 0.18;
+      b.turnRate = DIFFICULTY.turnRateMin + Math.random() * (DIFFICULTY.turnRateMax - DIFFICULTY.turnRateMin);
+      b.aimHeightBias = -0.1 + Math.random() * 0.2;
     }
     _createAgents() {
       const p = Object.assign(this._baseAgent(), { id: "player", name: PLAYER_NAME, team: "blue", isPlayer: true });
@@ -49470,6 +49917,7 @@ void main() {
           pitch: 0,
           lastShotTime: -99
         });
+        this._rollBotPersonality(b, isAlly, idx2, team);
         b.model = new CharacterModel(this.scene, { team, weaponId: "p9", name: isAlly ? name : "", skin: idx2 + (team === "red" ? 2 : 0), isAlly });
         this.bots.push(b);
         this.allAgents.push(b);
@@ -49528,6 +49976,7 @@ void main() {
     initForMenu() {
       this.phase = "menu";
       this.blueSide = "attack";
+      this.buyPhaseEnded = false;
       this.effects.reset();
       this.world.setBarriersVisible(false);
       this.world.bomb.visible = false;
@@ -49573,7 +50022,9 @@ void main() {
       this.viewmodel.setWeapon("p9", { animate: false });
       this.viewmodel.equipT = 1;
     }
-    startMatch() {
+    startMatch(opts = {}) {
+      if (opts && opts.seed !== void 0) this.setSeed(opts.seed);
+      if (opts && opts.difficulty !== void 0) this.setDifficulty(opts.difficulty);
       this.scores = { blue: 0, red: 0 };
       this.roundNumber = 1;
       this.blueSide = "attack";
@@ -49581,13 +50032,23 @@ void main() {
       this.halfSwapFlag = false;
       this.lastRoundSummary = null;
       this.matchEndInfo = null;
+      this.roundHistory = [];
       this.timer = 0;
+      this.time = 0;
+      this._roundTrack = this._blankRoundTrack();
       for (const a of this.allAgents) {
         a.money = ECONOMY.START_MONEY;
         a.kills = 0;
         a.deaths = 0;
         a.roundKills = 0;
         a.roundKillReward = 0;
+        a.stats = this._blankStats();
+      }
+      for (const b of this.bots) {
+        const isAlly = b.team === "blue";
+        this._rollBotPersonality(b, isAlly, 0, b.team);
+        b._baseSkill = { reactionMul: b.reactionMul, aimErrMul: b.aimErrMul, turnRate: b.turnRate };
+        this._applyDifficultyToBot(b);
       }
       this.startRound();
     }
@@ -49608,6 +50069,12 @@ void main() {
       a.roundShots = 0;
       a.roundDamage = 0;
       a.damageTakenThisRound = 0;
+      a.roundHeadshots = 0;
+      a.roundHits = 0;
+      a.roundFirstBlood = false;
+      a.roundMultikill = 0;
+      a.roundKillTimes = [];
+      a.roundDistinctKills = /* @__PURE__ */ new Set();
       a.defusing = false;
       a.action = null;
       a._defuseTick = 0;
@@ -49615,6 +50082,7 @@ void main() {
       a.vx = 0;
       a.vz = 0;
       a.pitch = 0;
+      a._lastPurchase = null;
     }
     startRound() {
       const p = this.player;
@@ -49635,7 +50103,11 @@ void main() {
       this.world.setBarriersVisible(true);
       this.buyMenuOpen = false;
       this.buyNotice = null;
+      this.buyPhaseEnded = false;
+      this._firstBloodDone = false;
+      this._clutchArmed = false;
       for (const a of this.allAgents) this._resetAgentForRound(a);
+      this._roundTrack = this._blankRoundTrack();
       const blueSide = this.blueSide;
       const redSide = otherSide(blueSide);
       const blueSpawn = SPAWN_POINTS[blueSide];
@@ -49730,6 +50202,7 @@ void main() {
       this.phase = "live";
       this.timer = ROUND_TIME;
       this.buyMenuOpen = false;
+      this.buyPhaseEnded = true;
       this.world.setBarriersVisible(false);
       this.audio.phaseStart();
       this.hud?.onPhaseLive();
@@ -49754,13 +50227,16 @@ void main() {
     }
     buyMenuMove(dir) {
       const n = BUY_CATEGORIES.length;
-      this.buyCategory = (this.buyCategory + dir + n) % n;
+      const step = Number.isFinite(dir) ? Math.trunc(dir) : 0;
+      this.buyCategory = ((this.buyCategory + step) % n + n) % n;
       this.buyNotice = null;
       this.audio.uiClick();
     }
     buyMenuSelect(num) {
+      const n = Number(num);
+      if (!Number.isInteger(n) || n < 1) return;
       const cat = BUY_CATEGORIES[this.buyCategory];
-      const id = cat.items[num - 1];
+      const id = cat.items[n - 1];
       if (!id) return;
       const res = this.buyItem(this.player, id);
       if (!res.ok) {
@@ -49769,9 +50245,12 @@ void main() {
       }
     }
     canBuy(agent, id) {
+      if (!agent || typeof id !== "string") return { ok: false, reason: "\u65E0\u6548\u8BF7\u6C42" };
       const side = this.sideOf(agent.team);
-      const wpn = WEAPONS[id], eq = EQUIPMENT[id], gn = GRENADES[id];
-      if (this.phase !== "buy") return { ok: false, reason: "\u4E0D\u5728\u8D2D\u4E70\u9636\u6BB5" };
+      const wpn = Object.prototype.hasOwnProperty.call(WEAPONS, id) ? WEAPONS[id] : null;
+      const eq = Object.prototype.hasOwnProperty.call(EQUIPMENT, id) ? EQUIPMENT[id] : null;
+      const gn = Object.prototype.hasOwnProperty.call(GRENADES, id) ? GRENADES[id] : null;
+      if (this.phase !== "buy" || this.buyPhaseEnded) return { ok: false, reason: "\u4E0D\u5728\u8D2D\u4E70\u9636\u6BB5" };
       if (!agent.alive) return { ok: false, reason: "\u5DF2\u9635\u4EA1" };
       if (wpn) {
         if (id === "p9") return { ok: false, owned: true, price: 0, name: wpn.name };
@@ -49811,20 +50290,27 @@ void main() {
       const wpn = WEAPONS[id];
       if (wpn) {
         if (wpn.cls === "pistol") {
+          const prev = agent.pistol, prevAmmo = agent.ammo.pistol;
           agent.pistol = id;
           agent.ammo.pistol = { mag: wpn.mag, reserve: wpn.reserve };
+          agent._lastPurchase = { kind: "pistol", id, prev, prevAmmo, price: chk.price };
           if (agent.isPlayer) this.selectPlayerSlot("pistol", null, { fromBuy: true, force: true });
         } else {
+          const prev = agent.primary, prevAmmo = agent.ammo.primary;
           agent.primary = id;
           agent.ammo.primary = { mag: wpn.mag, reserve: wpn.reserve };
+          agent._lastPurchase = { kind: "primary", id, prev, prevAmmo, price: chk.price };
           if (agent.isPlayer) this.selectPlayerSlot("primary", null, { fromBuy: true, force: true });
         }
       } else if (id === "armor") {
         agent.armor = 100;
+        agent._lastPurchase = { kind: "armor", id, price: chk.price };
       } else if (id === "kit") {
         agent.kit = true;
+        agent._lastPurchase = { kind: "kit", id, price: chk.price };
       } else if (GRENADES[id]) {
         agent.nades[id] = (agent.nades[id] || 0) + 1;
+        agent._lastPurchase = { kind: "nade", id, price: chk.price };
       }
       if (agent.isPlayer) {
         agent.boughtAnything = true;
@@ -49833,10 +50319,51 @@ void main() {
       }
       return { ok: true, price: chk.price, name: chk.name, item: id };
     }
+    // Undo the player's most recent purchase (only valid in the same buy phase).
+    // Weapons refund the full price and restore the previous slot contents;
+    // armor / kit / grenades refund their full price and are removed.
+    refundLastBuy() {
+      if (this.phase !== "buy" || this.buyPhaseEnded) return { ok: false, reason: "\u4E0D\u5728\u8D2D\u4E70\u9636\u6BB5" };
+      const p = this.player;
+      const lp = p._lastPurchase;
+      if (!lp) return { ok: false, reason: "\u6CA1\u6709\u53EF\u64A4\u9500\u7684\u8D2D\u4E70" };
+      p.money = Math.min(ECONOMY.MAX_MONEY, p.money + lp.price);
+      if (lp.kind === "primary" || lp.kind === "pistol") {
+        if (lp.kind === "primary") {
+          p.primary = lp.prev;
+          p.ammo.primary = lp.prevAmmo;
+          if (!p.primary && p.activeSlot === "primary") this.selectPlayerSlot("pistol", null, { fromBuy: true, force: true });
+        } else {
+          p.pistol = lp.prev;
+          p.ammo.pistol = lp.prevAmmo;
+          if (p.activeSlot === "pistol") this.selectPlayerSlot("pistol", null, { fromBuy: true, force: true });
+        }
+      } else if (lp.kind === "armor") p.armor = 0;
+      else if (lp.kind === "kit") p.kit = false;
+      else if (lp.kind === "nade") p.nades[lp.id] = Math.max(0, (p.nades[lp.id] || 0) - 1);
+      p._lastPurchase = null;
+      p.boughtAnything = true;
+      this.audio.uiClick();
+      this.buyNotice = { text: `\u5DF2\u64A4\u9500\u8D2D\u4E70  +${fmtMoney(lp.price)}`, ok: true, t: this.time };
+      return { ok: true, price: lp.price, item: lp.id };
+    }
+    // Apply the active difficulty preset to a bot's base multipliers. Called at
+    // match start and whenever the preset changes (menu only in UI).
+    _applyDifficultyToBot(b) {
+      const d = this.getDifficulty();
+      const base = b._baseSkill || (b._baseSkill = {
+        reactionMul: b.reactionMul,
+        aimErrMul: b.aimErrMul,
+        turnRate: b.turnRate
+      });
+      b.reactionMul = base.reactionMul * d.reactionMul;
+      b.aimErrMul = base.aimErrMul * d.aimErrMul;
+      b.turnRate = base.turnRate * d.turnMul;
+    }
     // ---------------------------------------------------------------- player actions
     getPlayerActiveItem() {
       const p = this.player;
-      if (p.activeSlot === "primary") return p.primary ? WEAPONS[p.primary] : null;
+      if (p.activeSlot === "primary") return p.primary ? WEAPONS[p.primary] || null : null;
       if (p.activeSlot === "pistol") return WEAPONS[p.pistol] || WEAPONS.p9;
       if (p.activeSlot === "knife") return WEAPONS.knife;
       return null;
@@ -49877,6 +50404,8 @@ void main() {
       p.scoped = false;
       p.activeSlot = slot;
       p.activeNade = slot === "grenade" ? nadeType : null;
+      p.recoilAccumPitch = 0;
+      p.recoilAccumYaw = 0;
       p.equipTimer = opts.fromBuy ? 0.22 : 0.34;
       p.spreadBloom = 0;
       p.fireTimer = Math.max(p.fireTimer, 0.08);
@@ -49985,12 +50514,18 @@ void main() {
       spread += p.spreadBloom;
       const pellets = weapon.pellets || 1;
       const muzzle = this.calcMuzzle(origin, dir, p.yaw, p.pitch);
+      let anyHit = false;
       for (let i = 0; i < pellets; i++) {
         const dd = spreadDir(dir, spread);
         const res = this.fireHitscan(p, weapon, origin.x, origin.y, origin.z, dd.x, dd.y, dd.z);
+        if (res.target) anyHit = true;
         if (i === 0 || pellets > 1 && i % 3 === 1) {
           this.effects.tracer(muzzle, res.endPoint, 16769704, pellets > 1 ? 8e-3 : 0.013);
         }
+      }
+      if (anyHit) {
+        p.roundHits = (p.roundHits || 0) + 1;
+        p.stats.shotsHit++;
       }
       ammo.mag--;
       p.spreadBloom = Math.min(weapon.bloomMax, p.spreadBloom + weapon.bloom);
@@ -50003,6 +50538,7 @@ void main() {
       p.fireTimer = 60 / weapon.rpm;
       p.lastShotTime = this.time;
       p.roundShots++;
+      p.stats.shotsFired++;
       if (weapon.boltTime) {
         p.boltTimer = weapon.boltTime;
         p.scoped = false;
@@ -50147,8 +50683,10 @@ void main() {
       }
     }
     damageAgent(target, raw, attacker, weapon, opts = {}) {
-      if (!target.alive) return 0;
+      if (!target || !target.alive) return 0;
       if (this.phase !== "live" && this.phase !== "planted") return 0;
+      if (!Number.isFinite(raw) || raw <= 0) return 0;
+      raw = Math.min(raw, MAX_HP * 4);
       let dmg = raw;
       const noArmor = opts.noArmor || opts.headshot;
       if (!noArmor && target.armor > 0) {
@@ -50156,9 +50694,14 @@ void main() {
         target.armor -= absorbed;
         dmg -= absorbed;
       }
+      if (target.armor < 0) target.armor = 0;
       target.hp -= dmg;
       target.damageTakenThisRound = (target.damageTakenThisRound || 0) + dmg;
-      if (attacker && attacker !== target) attacker.roundDamage = (attacker.roundDamage || 0) + dmg;
+      if (target.stats) target.stats.damageTaken += dmg;
+      if (attacker && attacker !== target) {
+        attacker.roundDamage = (attacker.roundDamage || 0) + dmg;
+        if (attacker.stats) attacker.stats.damageDealt += dmg;
+      }
       if (target.isPlayer) {
         this.audio.hurt(dmg);
         const p = target;
@@ -50168,7 +50711,7 @@ void main() {
         const sx = area2 && opts.point ? opts.point.x : attacker ? attacker.x : p.x + Math.sin(p.yaw) * 5;
         const sz = area2 && opts.point ? opts.point.z : attacker ? attacker.z : p.z + Math.cos(p.yaw) * 5;
         if (!opts.silent) this.hud?.onPlayerDamaged(dmg, sx, sz, opts.source || "bullet");
-        if (!target.alive) return dmg;
+        if (target.hp > 0) return dmg;
       } else if (target.ai && attacker && attacker !== target) {
         target.ai.hurtAt = this.time;
         target.ai.hurtFrom = { x: attacker.x, z: attacker.z, id: attacker.id };
@@ -50186,6 +50729,7 @@ void main() {
       victim.hp = 0;
       victim.deaths++;
       victim.action = null;
+      if (victim.stats) victim.stats.deaths++;
       if (!victim.isPlayer) {
         if (victim.ai) {
           victim.ai.planting = false;
@@ -50208,14 +50752,56 @@ void main() {
         this.audio.death();
         this.viewmodel.cancelReload();
       }
-      let weaponName = weapon ? weapon.short : source === "fire" ? "\u71C3\u70E7\u74F6" : source === "he" ? "\u9AD8\u7206\u624B\u96F7" : "\u73AF\u5883";
+      const track = this._roundTrack;
+      let weaponName = weapon ? weapon.short : source === "fire" ? "\u71C3\u70E7\u74F6" : source === "he" ? "\u9AD8\u7206\u624B\u96F7" : source === "explosion" ? "\u70B8\u5F39" : "\u73AF\u5883";
       let reward = 0;
+      let firstBlood = false;
+      let multikill = 0;
+      let isAce = false;
       if (killer && killer !== victim) {
         killer.kills++;
         killer.roundKills = (killer.roundKills || 0) + 1;
+        if (headshot && killer.stats) killer.stats.headshots++;
         reward = source === "fire" || source === "he" || !weapon ? 300 : weapon.killReward;
         killer.roundKillReward = (killer.roundKillReward || 0) + reward;
         killer.money = Math.min(ECONOMY.MAX_MONEY, killer.money + reward);
+        if (killer.stats) {
+          killer.stats.moneyEarned += reward;
+          const wk = weapon ? weapon.id : source === "fire" ? "molotov" : source === "he" ? "he" : "other";
+          killer.stats.killsByWeapon[wk] = (killer.stats.killsByWeapon[wk] || 0) + 1;
+        }
+        if (!this._firstBloodDone) {
+          this._firstBloodDone = true;
+          firstBlood = true;
+          killer.roundFirstBlood = true;
+          if (killer.stats) killer.stats.firstBloods++;
+        }
+        killer.roundKillTimes = pruneKillTimes(killer.roundKillTimes || [], this.time, MULTIKILL_WINDOW);
+        killer.roundKillTimes.push(this.time);
+        const chain = chainLength(killer.roundKillTimes, this.time, MULTIKILL_WINDOW);
+        const prevBest = killer.roundMultikill || 0;
+        if (chain > prevBest) {
+          killer.roundMultikill = chain;
+          if (chain >= 2 && killer.stats) killer.stats.multiKills++;
+        }
+        if (chain >= 2) {
+          multikill = chain;
+          if (killer.isPlayer) track.multiBest = Math.max(track.multiBest, chain);
+        }
+        if (killer.roundDistinctKills) {
+          killer.roundDistinctKills.add(victim.id);
+          const enemyCount = this.allAgents.filter((a) => a.team === victim.team).length;
+          if (killer.roundDistinctKills.size >= Math.min(ACE_KILLS, enemyCount)) {
+            isAce = true;
+            killer.stats.aces++;
+          }
+        }
+      }
+      if (victim.isPlayer) {
+        track.playerDeaths++;
+      } else if (killer && killer.isPlayer) {
+        track.playerKills++;
+        if (headshot) track.playerHeadshots++;
       }
       const entry = {
         killerName: killer && killer !== victim ? killer.name : "\u73AF\u5883",
@@ -50230,9 +50816,16 @@ void main() {
         playerKill: !!(killer && killer.isPlayer),
         playerDeath: victim.isPlayer,
         reward,
-        t: this.time
+        t: this.time,
+        firstBlood,
+        multikill,
+        multikillLabel: multikill ? MULTIKILL_LABELS[multikill] || `${multikill} \u8FDE\u6740` : null,
+        ace: isAce
       };
       this.hud?.onKill(entry);
+      if (this.player.alive && !this._clutchArmed && this.aliveCount("blue") === 1 && this.aliveCount("red") >= 2) {
+        this._clutchArmed = true;
+      }
       if (this.phase === "planted" && !victim.isPlayer && victim.ai && victim.ai.isBotDefuser) {
         onBotDefuserLost(this, victim);
       }
@@ -50254,6 +50847,8 @@ void main() {
       b.plantedAt = this.time;
       b.planterName = agent.name;
       b.planterTeam = agent.team;
+      b.planterId = agent.id;
+      if (agent.stats) agent.stats.plants++;
       b.defuseProgress = 0;
       b.defuserId = null;
       b.defuserName = null;
@@ -50316,6 +50911,7 @@ void main() {
         b.defuseProgress = b.defuseTotal;
         b.defused = true;
         agent.defusing = false;
+        if (agent.stats) agent.stats.defuses++;
         this.endRound(this.defendingTeam(), "defuse", agent);
       }
       return b.defuseProgress;
@@ -50648,6 +51244,11 @@ void main() {
         for (const b of this.bots) updateBot(b, this, dt);
         return;
       }
+      this.updateGrenades(dt);
+      if (this.phase !== "live" && this.phase !== "planted") {
+        for (const b of this.bots) updateBot(b, this, dt);
+        return;
+      }
       this.updatePlayer(dt);
       if (this.phase !== "live" && this.phase !== "planted") {
         for (const b of this.bots) updateBot(b, this, dt);
@@ -50658,11 +51259,8 @@ void main() {
         if (this.phase !== "live" && this.phase !== "planted") break;
       }
       if (this.phase === "live" || this.phase === "planted") {
-        this.updateGrenades(dt);
-        if (this.phase === "live" || this.phase === "planted") {
-          this.updateSpectate(dt);
-          this.checkRoundState();
-        }
+        this.updateSpectate(dt);
+        this.checkRoundState();
       }
       if (this.phase === "roundEnd") {
         for (const b of this.bots) updateBot(b, this, dt);
@@ -50810,7 +51408,7 @@ void main() {
       }
       if (this.phase === "planted" && side === "defend") {
         const b = this.bomb;
-        const near = Math.hypot(p.x - b.x, p.z - b.z) <= 1.65;
+        const near = Math.hypot(p.x - b.x, p.z - b.z) <= DEFUSE_RANGE;
         if (near && holdingStill) {
           if (!p.action || p.action.type !== "defuse") {
             if (p.reloading) {
@@ -50845,6 +51443,11 @@ void main() {
         if (this.aliveCount(def) === 0) this.endRound(this.attackingTeam(), "elimination");
       }
     }
+    // MVP of the round: winning team player with the highest score (kills*2 +
+    // damage/100 + plants/defuses + objective bonus). Returns the agent or null.
+    _computeRoundMvp(winnerTeam, extraAgent, reason) {
+      return pickMvp(this.allAgents, winnerTeam, { reason, extraAgent, bomb: this.bomb });
+    }
     endRound(winnerTeam, reason, extraAgent = null) {
       if (this.phase !== "live" && this.phase !== "planted") return;
       const attackerTeam = this.attackingTeam(), defenderTeam = this.defendingTeam();
@@ -50854,6 +51457,21 @@ void main() {
       this.scores[winnerTeam]++;
       this.lossStreak[winnerTeam] = 0;
       this.lossStreak[loser] = Math.min(8, this.lossStreak[loser] + 1);
+      const track = this._roundTrack;
+      const player = this.player;
+      track.playerDamage = player.roundDamage || 0;
+      track.playerShots = player.roundShots || 0;
+      track.playerHits = player.roundHits || 0;
+      const mvp = this._computeRoundMvp(winnerTeam, extraAgent, reason);
+      if (mvp && mvp.stats) mvp.stats.mvps++;
+      const playerClutch = isClutch({ playerTeam: this.player.team, winnerTeam, playerAlive: this.player.alive, armed: this._clutchArmed });
+      if (playerClutch && this.player.stats) this.player.stats.clutches++;
+      for (const a of this.allAgents) {
+        if (a.stats) {
+          if (a.team === winnerTeam) a.stats.roundWins++;
+          else a.stats.roundLosses++;
+        }
+      }
       for (const a of this.allAgents) {
         const lines = [];
         if (a.team === winnerTeam) {
@@ -50877,6 +51495,7 @@ void main() {
       }
       this.buyMenuOpen = false;
       this.buyNotice = null;
+      this.buyPhaseEnded = true;
       const p = this.player;
       p.input.fireHeld = false;
       p.input.use = false;
@@ -50938,8 +51557,35 @@ void main() {
         kills: p.roundKills,
         matchOver,
         matchPoint: this.scores[winnerTeam] >= SCORE_TO_WIN - 1,
-        scoreToWin: SCORE_TO_WIN
+        scoreToWin: SCORE_TO_WIN,
+        mvp: mvp ? { id: mvp.id, name: mvp.name, team: mvp.team, kills: mvp.roundKills, damage: Math.round(mvp.roundDamage || 0) } : null,
+        playerClutch,
+        playerStats: {
+          kills: track.playerKills,
+          deaths: track.playerDeaths,
+          damage: Math.round(track.playerDamage),
+          headshots: track.playerHeadshots,
+          multiBest: track.multiBest,
+          shots: track.playerShots,
+          hits: track.playerHits
+        },
+        firstBlood: this._firstBloodDone === true && this.player.roundFirstBlood === true,
+        planted: wasPlanted,
+        site: this.bomb.site
       };
+      this.roundHistory.push({
+        roundNumber: this.roundNumber,
+        winnerTeam,
+        reason,
+        blueSide: this.blueSide,
+        scores: { blue: this.scores.blue, red: this.scores.red },
+        mvp: summary.mvp ? summary.mvp.name : null,
+        playerKills: track.playerKills,
+        playerDeaths: track.playerDeaths,
+        playerWon,
+        planted: wasPlanted,
+        site: this.bomb.site
+      });
       this.roundEndTimer = 5.6;
       this.roundEndInfo = summary;
       this.lastRoundSummary = summary;
@@ -50965,6 +51611,8 @@ void main() {
       const winnerTeam = this.scores.blue >= SCORE_TO_WIN ? "blue" : "red";
       this.world.setBarriersVisible(false);
       this.clearGrenades();
+      const scoreboard = this.getScoreboard();
+      const playerRow = scoreboard.find((r) => r.id === this.player.id);
       const info = {
         winnerTeam,
         playerWon: winnerTeam === "blue",
@@ -50973,11 +51621,52 @@ void main() {
         playerKills: this.player.kills,
         playerDeaths: this.player.deaths,
         roundsPlayed: this.roundNumber,
-        scoreToWin: SCORE_TO_WIN
+        scoreToWin: SCORE_TO_WIN,
+        difficulty: this.difficulty,
+        playerStats: playerRow ? { ...playerRow } : null,
+        mvp: scoreboard.length ? { ...scoreboard[0] } : null,
+        scoreboard,
+        history: this.roundHistory.slice()
       };
       this.matchEndInfo = info;
       this.hud?.onMatchEnd(info);
       this.audio.matchEnd(info.playerWon);
+    }
+    // Aggregated per-agent scoreboard sorted by impact score. Used by the match
+    // end overlay and available to tests / tooling.
+    getScoreboard() {
+      const rows = this.allAgents.map((a) => {
+        const s = a.stats || this._blankStats();
+        const score = impactScore(s);
+        return {
+          id: a.id,
+          name: a.name,
+          team: a.team,
+          isPlayer: !!a.isPlayer,
+          kills: a.kills,
+          deaths: a.deaths,
+          assists: 0,
+          kd: kdRatio(a.kills, a.deaths),
+          headshots: s.headshots,
+          damageDealt: Math.round(s.damageDealt),
+          damageTaken: Math.round(s.damageTaken),
+          shotsFired: s.shotsFired,
+          shotsHit: s.shotsHit,
+          accuracy: accuracyPct(s.shotsHit, s.shotsFired),
+          plants: s.plants,
+          defuses: s.defuses,
+          firstBloods: s.firstBloods,
+          clutches: s.clutches,
+          aces: s.aces,
+          multiKills: s.multiKills,
+          mvps: s.mvps,
+          moneyEarned: s.moneyEarned,
+          score,
+          killsByWeapon: { ...s.killsByWeapon }
+        };
+      });
+      rows.sort((x, y) => y.score - x.score || y.kills - x.kills || x.deaths - y.deaths);
+      return rows;
     }
   };
   function _resetPerRoundExtras(b) {
@@ -50987,6 +51676,12 @@ void main() {
   }
 
   // game/src/hud.js
+  function el(tag, cls, text) {
+    const n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text !== void 0 && text !== null) n.textContent = String(text);
+    return n;
+  }
   var $ = (id) => document.getElementById(id);
   var HUD = class {
     constructor(game2, world2) {
@@ -51070,7 +51765,15 @@ void main() {
         "match-title",
         "match-reason",
         "match-stats",
-        "btn-restart"
+        "btn-restart",
+        "round-mvp",
+        "round-achievements",
+        "match-scoreboard",
+        "match-mvp",
+        "diff-buttons",
+        "scoreboard-overlay",
+        "live-scoreboard",
+        "diff-desc"
       ];
       for (const id of ids) this.el[id] = $(id);
       this.el.ammoRow = this.el["ammo-mag"].parentElement;
@@ -51105,6 +51808,68 @@ void main() {
       this._cache = new globalThis.Map();
       this._radarAcc = 1;
       this.el.killfeed.innerHTML = "";
+      this._sbAcc = 0;
+      this._sbVisible = false;
+      this._sbSig = "";
+      this._initDifficultyButtons();
+    }
+    // Difficulty selector on the start screen (recruit / veteran / elite).
+    _initDifficultyButtons() {
+      const wrap = this.el["diff-buttons"];
+      if (!wrap) return;
+      const render = () => {
+        const cur = this.game.difficulty;
+        for (const btn of wrap.querySelectorAll(".diff-btn")) {
+          const on = btn.dataset.diff === cur;
+          btn.classList.toggle("active", on);
+          btn.setAttribute("aria-pressed", on ? "true" : "false");
+        }
+        const d = DIFFICULTY_PRESETS[cur] || DIFFICULTY_PRESETS.veteran;
+        if (this.el["diff-desc"]) this.el["diff-desc"].textContent = d.desc;
+      };
+      wrap.addEventListener("click", (e) => {
+        const btn = e.target && e.target.closest ? e.target.closest(".diff-btn") : null;
+        if (!btn) return;
+        this.game.setDifficulty(btn.dataset.diff);
+        this.game.audio?.uiClick();
+        render();
+      });
+      this._renderDifficulty = render;
+      render();
+    }
+    // Show / hide the live tactical scoreboard (Tab held).
+    setScoreboardVisible(v) {
+      if (this._sbVisible === !!v) return;
+      this._sbVisible = !!v;
+      if (this.el["scoreboard-overlay"]) this.el["scoreboard-overlay"].classList.toggle("hidden", !this._sbVisible);
+      if (this._sbVisible) this._sbAcc = 1;
+    }
+    _renderLiveScoreboard() {
+      const box = this.el["live-scoreboard"];
+      if (!box) return;
+      const rows = this.game.getScoreboard();
+      const sig = rows.map((r) => `${r.id}:${r.kills}:${r.deaths}:${r.score}:${r.mvps}`).join("|");
+      if (sig === this._sbSig) return;
+      this._sbSig = sig;
+      box.innerHTML = "";
+      const head = el("div", "sb-row sb-head");
+      for (const [txt, cls] of [["\u73A9\u5BB6", "sb-name"], ["\u961F\u4F0D", "sb-team"], ["\u51FB\u6740", "sb-num"], ["\u9635\u4EA1", "sb-num"], ["\u7206\u5934", "sb-num"], ["\u4F24\u5BB3", "sb-num"], ["\u547D\u4E2D\u7387", "sb-num"], ["MVP", "sb-num"], ["\u8BC4\u5206", "sb-num"]]) {
+        head.appendChild(el("span", cls, txt));
+      }
+      box.appendChild(head);
+      for (const row of rows) {
+        const r = el("div", "sb-row" + (row.isPlayer ? " me" : ""));
+        r.appendChild(el("span", "sb-name " + row.team, row.name));
+        r.appendChild(el("span", "sb-team", row.team === "blue" ? "\u84DD" : "\u7EA2"));
+        r.appendChild(el("span", "sb-num", row.kills));
+        r.appendChild(el("span", "sb-num", row.deaths));
+        r.appendChild(el("span", "sb-num", row.headshots));
+        r.appendChild(el("span", "sb-num", row.damageDealt));
+        r.appendChild(el("span", "sb-num", `${row.accuracy}%`));
+        r.appendChild(el("span", "sb-num", row.mvps));
+        r.appendChild(el("span", "sb-num sb-score", row.score));
+        box.appendChild(r);
+      }
     }
     mapX(x) {
       return this.rox + x * this.mapS;
@@ -51283,8 +52048,8 @@ void main() {
       this.showBanner("BOMB PLANTED \xB7 \u70B8\u5F39\u5DF2\u5B89\u653E", `${site} \u70B9`, `${agent.name} \u5B8C\u6210\u5B89\u653E \xB7 40 \u79D2\u540E\u7206\u70B8`, 2.6, "defend");
     }
     onKill(entry) {
-      const el = document.createElement("div");
-      el.className = "kf-entry" + (entry.playerInvolved ? " mine" : "");
+      const el2 = document.createElement("div");
+      el2.className = "kf-entry" + (entry.playerInvolved ? " mine" : "");
       const mk = (cls, text) => {
         const s = document.createElement("span");
         s.className = cls;
@@ -51292,25 +52057,37 @@ void main() {
         return s;
       };
       if (entry.killerTeam) {
-        el.appendChild(mk("kf-name " + entry.killerTeam, entry.killerName));
-        el.appendChild(mk("kf-weapon", entry.weaponShort));
-        if (entry.headshot) el.appendChild(mk("kf-head", "\u7206\u5934"));
-        el.appendChild(mk("kf-arrow", "\u203A"));
+        el2.appendChild(mk("kf-name " + entry.killerTeam, entry.killerName));
+        el2.appendChild(mk("kf-weapon", entry.weaponShort));
+        if (entry.headshot) el2.appendChild(mk("kf-head", "\u7206\u5934"));
+        el2.appendChild(mk("kf-arrow", "\u203A"));
       }
-      el.appendChild(mk("kf-name " + entry.victimTeam, entry.victimName));
+      el2.appendChild(mk("kf-name " + entry.victimTeam, entry.victimName));
       if (entry.playerKill && entry.reward) {
         const r = mk("kf-reward", `+$${entry.reward}`);
         r.style.cssText = "color:#ffb454;font:700 11px var(--mono);margin-left:2px;";
-        el.appendChild(r);
+        el2.appendChild(r);
+      }
+      if (entry.firstBlood) {
+        const fb = mk("kf-tag firstblood", "\u9996\u6740");
+        el2.appendChild(fb);
+      }
+      if (entry.multikillLabel) {
+        const mk2 = mk("kf-tag multikill", entry.multikillLabel);
+        el2.appendChild(mk2);
+      }
+      if (entry.ace) {
+        const ac = mk("kf-tag ace", "ACE");
+        el2.appendChild(ac);
       }
       const feed = this.el.killfeed;
-      feed.prepend(el);
+      feed.prepend(el2);
       while (feed.children.length > 6) feed.removeChild(feed.lastChild);
       setTimeout(() => {
-        el.classList.add("fade");
+        el2.classList.add("fade");
       }, 4800);
       setTimeout(() => {
-        if (el.parentNode) el.parentNode.removeChild(el);
+        if (el2.parentNode) el2.parentNode.removeChild(el2);
       }, 5400);
     }
     onHitmarker(head, kill) {
@@ -51381,6 +52158,29 @@ void main() {
         row.append(a, b);
         list.appendChild(row);
       }
+      const ach = this.el["round-achievements"];
+      if (ach) {
+        ach.innerHTML = "";
+        const tags = [];
+        if (summary.firstBlood) tags.push("\u9996\u6740");
+        if (summary.playerStats && summary.playerStats.multiBest >= 2) {
+          const lbl = summary.playerStats.multiBest >= 3 ? `${summary.playerStats.multiBest} \u6740` : "\u53CC\u6740";
+          tags.push(lbl);
+        }
+        if (summary.playerClutch) tags.push("\u6B8B\u5C40\u7FFB\u76D8 CLUTCH");
+        if (summary.playerStats && summary.playerStats.headshots >= 2) tags.push(`\u7206\u5934 \xD7${summary.playerStats.headshots}`);
+        if (tags.length) {
+          for (const t of tags) ach.appendChild(el("span", "ach-tag", t));
+          ach.classList.remove("hidden");
+        } else ach.classList.add("hidden");
+      }
+      const mvpEl = this.el["round-mvp"];
+      if (mvpEl) {
+        if (summary.mvp) {
+          mvpEl.textContent = `\u672C\u56DE\u5408 MVP \xB7 ${summary.mvp.name}\uFF08${summary.mvp.kills} \u51FB\u6740 \xB7 ${summary.mvp.damage} \u4F24\u5BB3\uFF09`;
+          mvpEl.classList.remove("hidden");
+        } else mvpEl.classList.add("hidden");
+      }
       this.el["round-income-total"].textContent = `+${fmtMoney(summary.totalIncome)}`;
       const note = this.el["round-income-note"];
       if (summary.matchOver) {
@@ -51416,13 +52216,55 @@ void main() {
         d.append(b, s);
         return d;
       };
+      const ps = info.playerStats;
       stats.append(mk(String(info.scoreBlue), "\u6D77\u96BC\u7279\u52E4\u5F97\u5206"), mk(String(info.scoreRed), "\u8D64\u7802\u4F63\u5175\u5F97\u5206"), mk(String(info.playerKills), "\u4F60\u7684\u51FB\u6740"), mk(String(info.playerDeaths), "\u4F60\u7684\u9635\u4EA1"), mk(`${info.scoreToWin}`, "\u83B7\u80DC\u5206\u6570"), mk(String(info.roundsPlayed), "\u8FDB\u884C\u56DE\u5408"));
+      if (ps) {
+        stats.append(
+          mk(`${ps.accuracy}%`, "\u547D\u4E2D\u7387"),
+          mk(`${ps.headshots}`, "\u7206\u5934\u51FB\u6740"),
+          mk(String(ps.plants), "\u5B89\u653E\u70B8\u5F39"),
+          mk(String(ps.defuses), "\u62C6\u9664\u70B8\u5F39"),
+          mk(String(ps.clutches), "\u6B8B\u5C40\u7FFB\u76D8"),
+          mk(String(ps.mvps), "\u56DE\u5408 MVP")
+        );
+      }
+      const mvpEl = this.el["match-mvp"];
+      if (mvpEl) {
+        if (info.mvp) {
+          mvpEl.textContent = `\u5168\u573A MVP \xB7 ${info.mvp.name}\uFF08${info.mvp.kills} \u51FB\u6740 / ${info.mvp.deaths} \u9635\u4EA1 \xB7 \u8BC4\u5206 ${info.mvp.score}\uFF09`;
+          mvpEl.classList.remove("hidden");
+        } else mvpEl.classList.add("hidden");
+      }
+      const sbEl = this.el["match-scoreboard"];
+      if (sbEl && Array.isArray(info.scoreboard)) {
+        sbEl.innerHTML = "";
+        const head = el("div", "sb-row sb-head");
+        for (const [txt, cls] of [["\u73A9\u5BB6", "sb-name"], ["\u961F\u4F0D", "sb-team"], ["\u51FB\u6740", "sb-num"], ["\u9635\u4EA1", "sb-num"], ["\u7206\u5934", "sb-num"], ["\u4F24\u5BB3", "sb-num"], ["\u547D\u4E2D\u7387", "sb-num"], ["MVP", "sb-num"], ["\u8BC4\u5206", "sb-num"]]) {
+          head.appendChild(el("span", cls, txt));
+        }
+        sbEl.appendChild(head);
+        for (const row of info.scoreboard.slice(0, 10)) {
+          const r = el("div", "sb-row" + (row.isPlayer ? " me" : ""));
+          r.appendChild(el("span", "sb-name " + row.team, row.name));
+          r.appendChild(el("span", "sb-team", row.team === "blue" ? "\u84DD" : "\u7EA2"));
+          r.appendChild(el("span", "sb-num", row.kills));
+          r.appendChild(el("span", "sb-num", row.deaths));
+          r.appendChild(el("span", "sb-num", row.headshots));
+          r.appendChild(el("span", "sb-num", row.damageDealt));
+          r.appendChild(el("span", "sb-num", `${row.accuracy}%`));
+          r.appendChild(el("span", "sb-num", row.mvps));
+          r.appendChild(el("span", "sb-num sb-score", row.score));
+          sbEl.appendChild(r);
+        }
+        sbEl.classList.remove("hidden");
+      }
     }
     // ---------------------------------------------------------------- buy menu
     _buySig() {
       const g = this.game, p = g.player;
       const n = p.nades || {};
-      return [g.buyCategory, p.money, p.primary, p.pistol, p.armor >= 100, p.kit, n.he, n.flash, n.smoke, n.molotov, g.sideOf("blue"), g.roundNumber].join("|");
+      const lp = p._lastPurchase;
+      return [g.buyCategory, p.money, p.primary, p.pistol, p.armor >= 100, p.kit, n.he, n.flash, n.smoke, n.molotov, g.sideOf("blue"), g.roundNumber, lp ? lp.kind + lp.id : ""].join("|");
     }
     _statDots(v, max) {
       const n = Math.max(1, Math.min(5, Math.round(v / max * 5)));
@@ -51489,7 +52331,9 @@ void main() {
       });
       this.el["buy-items"].innerHTML = items;
       const side = g.sideOf("blue");
-      this.el["buy-note"].textContent = side === "defend" ? "\u9632\u5B88\u65B9\uFF1A\u53EF\u8D2D\u4E70\u62C6\u5F39\u5668\uFF0C\u62C6\u5F39\u65F6\u95F4 10 \u79D2 \u2192 5 \u79D2" : "\u8FDB\u653B\u65B9\uFF1A\u4E0D\u53EF\u8D2D\u4E70\u62C6\u5F39\u5668 \xB7 \u961F\u4F0D\u5171\u4EAB\u7206\u7834\u76EE\u6807\uFF0C\u4EFB\u610F\u8FDB\u653B\u65B9\u6210\u5458\u53EF\u4E0B\u5305";
+      const lp = p._lastPurchase;
+      const refundHint = lp ? ` \xB7 Z \u64A4\u9500\u4E0A\u4E00\u7B14\u8D2D\u4E70\uFF08+${fmtMoney(lp.price)}\uFF09` : "";
+      this.el["buy-note"].textContent = (side === "defend" ? "\u9632\u5B88\u65B9\uFF1A\u53EF\u8D2D\u4E70\u62C6\u5F39\u5668\uFF0C\u62C6\u5F39\u65F6\u95F4 10 \u79D2 \u2192 5 \u79D2" : "\u8FDB\u653B\u65B9\uFF1A\u4E0D\u53EF\u8D2D\u4E70\u62C6\u5F39\u5668 \xB7 \u961F\u4F0D\u5171\u4EAB\u7206\u7834\u76EE\u6807\uFF0C\u4EFB\u610F\u8FDB\u653B\u65B9\u6210\u5458\u53EF\u4E0B\u5305") + refundHint;
     }
     updateBuyMenu() {
       const g = this.game;
@@ -51522,8 +52366,8 @@ void main() {
     // ---------------------------------------------------------------- DOM helpers
     // Writing the same string/style to the DOM still triggers style work on
     // integrated GPUs, so cache the last value and only touch changed nodes.
-    _t(el, text) {
-      const k = el.id || el;
+    _t(el2, text) {
+      const k = el2.id || el2;
       let c = this._cache.get(k);
       if (!c) {
         c = {};
@@ -51531,11 +52375,11 @@ void main() {
       }
       if (c.t !== text) {
         c.t = text;
-        el.textContent = text;
+        el2.textContent = text;
       }
     }
-    _s(el, prop, val) {
-      const k = el.id || el;
+    _s(el2, prop, val) {
+      const k = el2.id || el2;
       let c = this._cache.get(k);
       if (!c) {
         c = {};
@@ -51544,13 +52388,13 @@ void main() {
       const key = "s_" + prop;
       if (c[key] !== val) {
         c[key] = val;
-        if (prop === "--gap") el.style.setProperty(prop, val);
-        else if (prop === "opacity") el.style.opacity = val;
-        else el.style[prop] = val;
+        if (prop === "--gap") el2.style.setProperty(prop, val);
+        else if (prop === "opacity") el2.style.opacity = val;
+        else el2.style[prop] = val;
       }
     }
-    _cls(el, cls) {
-      const k = el.id || el;
+    _cls(el2, cls) {
+      const k = el2.id || el2;
       let c = this._cache.get(k);
       if (!c) {
         c = {};
@@ -51558,11 +52402,11 @@ void main() {
       }
       if (c.cls !== cls) {
         c.cls = cls;
-        el.className = cls;
+        el2.className = cls;
       }
     }
-    _show(el, visible) {
-      this._cls(el, (this._cache.get(el.id)?.base || "") + (visible ? "" : " hidden"));
+    _show(el2, visible) {
+      this._cls(el2, (this._cache.get(el2.id)?.base || "") + (visible ? "" : " hidden"));
     }
     // ---------------------------------------------------------------- per-frame
     update(dt) {
@@ -51744,6 +52588,13 @@ void main() {
       this._s(this.el["fx-fire"], "opacity", p.burning > 0 ? "0.72" : "0");
       this._updatePrompts(g, p, dt);
       this.updateBuyMenu();
+      if (this._sbVisible) {
+        this._sbAcc += dt;
+        if (this._sbAcc >= 0.2) {
+          this._sbAcc = 0;
+          this._renderLiveScoreboard();
+        }
+      }
       if (g.phase === "roundEnd") {
         this.el["round-countdown"].textContent = Math.max(0, g.roundEndTimer).toFixed(1);
       }
@@ -51890,7 +52741,7 @@ void main() {
             }
           } else if (g.phase === "planted" && side === "defend") {
             const dB = Math.hypot(p.x - b.x, p.z - b.z);
-            if (dB <= 2.1) {
+            if (dB <= DEFUSE_RANGE) {
               showUse = true;
               useDefuse = true;
               useText = p.kit ? "\u6309\u4F4F E \u62C6\u9664\u70B8\u5F39\uFF08\u62C6\u5F39\u5668 5 \u79D2\uFF09" : "\u6309\u4F4F E \u62C6\u9664\u70B8\u5F39\uFF08\u5F92\u624B 10 \u79D2 \xB7 \u65E0\u62C6\u5F39\u5668\uFF09";
@@ -52167,6 +53018,7 @@ void main() {
     "KeyQ",
     "KeyB",
     "KeyM",
+    "KeyZ",
     "ShiftLeft",
     "ShiftRight",
     "Space",
@@ -52243,9 +53095,9 @@ void main() {
       lockGameKeys();
       return;
     }
-    const el = document.documentElement;
+    const el2 = document.documentElement;
     try {
-      const res = el.requestFullscreen ? el.requestFullscreen({ navigationUI: "hide" }) : null;
+      const res = el2.requestFullscreen ? el2.requestFullscreen({ navigationUI: "hide" }) : null;
       if (res && typeof res.then === "function") res.then(() => {
         lockGameKeys();
       }).catch(() => {
@@ -52257,6 +53109,7 @@ void main() {
     if (paused) return;
     paused = true;
     clearInputs();
+    hud.setScoreboardVisible(false);
     hud.showPause(true);
     appEl.classList.add("paused");
     if (document.pointerLockElement) {
@@ -52388,10 +53241,16 @@ void main() {
         game.buyMenuMove(1);
       } else if (/^Digit[1-9]$/.test(e.code)) {
         game.buyMenuSelect(parseInt(e.code.slice(5), 10));
+      } else if (e.code === "KeyZ") {
+        game.refundLastBuy();
       } else if (e.code === "Escape") {
         game.closeBuyMenu();
       }
       e.preventDefault();
+      return;
+    }
+    if (e.code === "Tab") {
+      if (game.phase === "live" || game.phase === "planted" || game.phase === "buy") hud.setScoreboardVisible(true);
       return;
     }
     if (e.code === "KeyB") {
@@ -52440,6 +53299,7 @@ void main() {
   });
   window.addEventListener("keyup", (e) => {
     keys[e.code] = false;
+    if (e.code === "Tab") hud.setScoreboardVisible(false);
     if (e.code === "KeyE") {
       useHeld = false;
       const inp = game.player.input;
@@ -52484,6 +53344,7 @@ void main() {
   });
   window.addEventListener("blur", () => {
     clearInputs();
+    hud.setScoreboardVisible(false);
   });
   function onResize() {
     const w = window.innerWidth, h = window.innerHeight;
@@ -52713,6 +53574,12 @@ void main() {
       p.pitch = Math.atan2(y - eyeY, Math.hypot(dx, dz));
     },
     startRound: () => game.startRound(),
+    setSeed(seed) {
+      return game.setSeed(seed);
+    },
+    setDifficulty(id) {
+      return game.setDifficulty(id);
+    },
     state() {
       const g = game, p = g.player;
       return {
@@ -52732,6 +53599,8 @@ void main() {
         pistol: p.pistol,
         nades: { ...p.nades },
         kit: p.kit,
+        difficulty: g.difficulty,
+        seed: g.seed,
         aliveBlue: g.aliveCount("blue"),
         aliveRed: g.aliveCount("red"),
         bomb: { planted: g.bomb.planted, site: g.bomb.site, timer: g.bomb.timer, defuseProgress: g.bomb.defuseProgress, defuserId: g.bomb.defuserId },

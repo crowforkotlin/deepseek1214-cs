@@ -1,10 +1,7 @@
-import { chromium } from 'playwright-core';
-import os from 'node:os'; import path from 'node:path';
-const browser = await chromium.launch({ executablePath: path.join(os.homedir(), '.cache/ms-playwright/chromium-1243/chrome-linux64/chrome'), headless: true, args: ['--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader','--ignore-gpu-blocklist'] });
-const page = await browser.newPage({ viewport: { width: 800, height: 500 } });
-page.on('pageerror', e => console.log('[pageerror]', String(e).slice(0,800)));
-await page.goto('http://localhost:8099/', { waitUntil: 'load' });
-await page.evaluate(() => __cs.startNoLock());
+import { launchBrowser, startServer, openGame } from './harness.mjs';
+const server = await startServer();
+const browser = await launchBrowser();
+const { page } = await openGame(browser, server.url);
 const out = await page.evaluate(() => {
   const g = __cs.game; const realHud = g.hud; g.hud = null; const realBots = g.bots.slice(); const step = 1/45; const res = [];
   function trial(weaponId, playerArmor, strafe, crouch, dist) {
@@ -43,4 +40,4 @@ const out = await page.evaluate(() => {
   return res;
 });
 for (const r of out) console.log(JSON.stringify(r));
-await browser.close();
+await browser.close(); server.stop();

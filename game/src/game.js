@@ -8,11 +8,16 @@ import {
   BOT_NAMES, PLAYER_NAME, BUY_TIME, ROUND_TIME, BOMB_TIME, PLANT_TIME,
   DEFUSE_TIME, DEFUSE_KIT_TIME, SCORE_TO_WIN, HALF_ROUNDS, MAX_HP,
   EYE_HEIGHT, CROUCH_EYE_HEIGHT, CHAR_RADIUS, DIFFICULTY, otherSide, otherTeam,
-  fmtMoney,
+  fmtMoney, DEFUSE_RANGE, MULTIKILL_WINDOW, MULTIKILL_LABELS, ACE_KILLS,
+  difficultyPreset, DIFFICULTY_PRESETS,
 } from './config.js';
 import * as Map from './map.js';
 import * as Bots from './bots.js';
 import { CharacterModel } from './characters.js';
+import { installSeededRandom } from './rng.js';
+import {
+  chainLength, pruneKillTimes, pickMvp, impactScore, kdRatio, accuracyPct, isClutch,
+} from './scoring.js';
 
 const SOUND_KEY = {
   p9: 'pistol', deagle: 'deagle', viper: 'smg', vandal: 'vandal', ranger: 'ranger',
@@ -96,9 +101,11 @@ export function raycastCharacter(agent, ox, oy, oz, dx, dy, dz, maxDist) {
 // ---------------------------------------------------------------------------
 // Grenade meshes (pooled geometry, per-type materials)
 // ---------------------------------------------------------------------------
-let _nadeCache = null;
-function nadeRes() {
-  if (_nadeCache) return _nadeCache;
+// Three.js geometry/material constructors draw UUIDs from Math.random(). All
+// pooled grenade resources are built once here at module load (before any
+// seeded match can start), so a seeded match never consumes RNG values on a
+// first-use lazy creation and replays stay identical across sessions.
+let _nadeCache = (() => {
   const cache = { sphere: new THREE.SphereGeometry(0.085, 12, 9), cyl: new THREE.CylinderGeometry(0.07, 0.07, 0.22, 10),
     band: new THREE.CylinderGeometry(0.09, 0.09, 0.038, 12, 1, true), cap: new THREE.CylinderGeometry(0.03, 0.03, 0.055, 8),
     mats: {} };
@@ -109,11 +116,11 @@ function nadeRes() {
       cap: new THREE.MeshStandardMaterial({ color: 0x9aa0a8, roughness: 0.35, metalness: 0.7 }),
     };
   }
-  _nadeCache = cache;
   return cache;
-}
+})();
+function nadeRes() { return _nadeCache; }
 function makeGrenadeMesh(type) {
-  const R = nadeRes();
+  const R = _nadeCache;
   const m = R.mats[type] || R.mats.he;
   const g = new THREE.Group();
   if (type === 'molotov') {
@@ -151,6 +158,14 @@ export class Game {
     this.matchEndInfo = null;
     this.timeScale = 1;
 
+    // Difficulty preset (bot skill scaling) and deterministic seed.
+    this.difficulty = 'veteran';
+    this._seedHandle = null;
+    this.seed = null;
+    this.roundHistory = [];
+    // Per-round player achievement trackers (multi-kills / clutch / ace).
+    this._roundTrack = this._blankRoundTrack();
+
     this.allAgents = [];
     this.agentById = {};
     this.bots = [];
@@ -162,16 +177,61 @@ export class Game {
     this.buyMenuOpen = false;
     this.buyCategory = 2; // rifles
     this.buyNotice = null;
+    // Buy-phase lock: buying is only allowed while the barriers are up.
+    // Once the live phase starts, or the round ends, purchases are refused.
+    this.buyPhaseEnded = false;
 
     this._createAgents();
     this.initForMenu();
+  }
+
+  _blankRoundTrack() {
+    return {
+      multiBest: 0,         // best multi-kill chain by the player this round
+      playerKills: 0,       // kills by the player this round
+      playerDeaths: 0,      // deaths of the player this round
+      playerDamage: 0,      // damage dealt by the player this round
+      playerHeadshots: 0,
+      playerShots: 0,
+      playerHits: 0,
+    };
+  }
+
+  // ---------------------------------------------------------------- difficulty / seed
+  setDifficulty(id) {
+    this.difficulty = DIFFICULTY_PRESETS[id] ? id : 'veteran';
+    for (const b of this.bots) this._applyDifficultyToBot(b);
+    return this.getDifficulty();
+  }
+  getDifficulty() { return difficultyPreset(this.difficulty); }
+
+  // Deterministic random stream for the whole match. Pass null/undefined to
+  // return to Math.random. Returns the active seed (or null).
+  setSeed(seed) {
+    if (this._seedHandle) { this._seedHandle.restore(); this._seedHandle = null; }
+    if (seed === null || seed === undefined || seed === '') {
+      this.seed = null;
+      return null;
+    }
+    this._seedHandle = installSeededRandom(seed);
+    this.seed = this._seedHandle.seed;
+    return this.seed;
   }
 
   _blankBomb() {
     return {
       planted: false, x: 0, z: 0, site: null, timer: 0, beepTimer: 0, ledOn: false, ledTimer: 0,
       defuseProgress: 0, defuseTotal: DEFUSE_TIME, defuserId: null, defuserName: null,
-      planterName: null, planterTeam: null, exploded: false, defused: false, plantedAt: 0,
+      planterName: null, planterTeam: null, planterId: null, exploded: false, defused: false, plantedAt: 0,
+    };
+  }
+
+  _blankStats() {
+    return {
+      kills: 0, deaths: 0, headshots: 0, damageDealt: 0, damageTaken: 0,
+      shotsFired: 0, shotsHit: 0, plants: 0, defuses: 0, roundWins: 0, roundLosses: 0,
+      firstBloods: 0, clutches: 0, aces: 0, multiKills: 0, mvps: 0,
+      moneyEarned: 0, killsByWeapon: {},
     };
   }
 
@@ -182,7 +242,18 @@ export class Game {
       ammo: { primary: null, pistol: { mag: WEAPONS.p9.mag, reserve: WEAPONS.p9.reserve } },
       kills: 0, deaths: 0, roundKills: 0, roundKillReward: 0, roundIncomeSummary: [], roundIncomeTotal: 0,
       roundKillsLog: [], x: 0, z: 0, yaw: 0, pitch: 0, vx: 0, vz: 0,
+      stats: this._blankStats(),
     };
+  }
+
+  // Per-bot personality values derived from the active RNG stream so seeded
+  // matches are reproducible. Called at creation and at every match start.
+  _rollBotPersonality(b, isAlly, idx, team) {
+    b.seed = Math.random() * 10;
+    b.reactionMul = isAlly ? (0.82 + Math.random() * 0.18) : (1.05 + Math.random() * 0.25);
+    b.aimErrMul = isAlly ? (0.85 + Math.random() * 0.15) : (1.08 + Math.random() * 0.18);
+    b.turnRate = DIFFICULTY.turnRateMin + Math.random() * (DIFFICULTY.turnRateMax - DIFFICULTY.turnRateMin);
+    b.aimHeightBias = -0.1 + Math.random() * 0.2;
   }
 
   _createAgents() {
@@ -204,6 +275,7 @@ export class Game {
         prefSniper: false, prefShotgun: false,
         model: null, ai: null, speed: 0, pitch: 0, lastShotTime: -99,
       });
+      this._rollBotPersonality(b, isAlly, idx, team);
       b.model = new CharacterModel(this.scene, { team, weaponId: 'p9', name: isAlly ? name : '', skin: idx + (team === 'red' ? 2 : 0), isAlly });
       this.bots.push(b); this.allAgents.push(b); this.agentById[b.id] = b;
       return b;
@@ -244,6 +316,7 @@ export class Game {
   initForMenu() {
     this.phase = 'menu';
     this.blueSide = 'attack';
+    this.buyPhaseEnded = false;
     this.effects.reset();
     this.world.setBarriersVisible(false);
     this.world.bomb.visible = false;
@@ -266,7 +339,9 @@ export class Game {
     this.viewmodel.equipT = 1;
   }
 
-  startMatch() {
+  startMatch(opts = {}) {
+    if (opts && opts.seed !== undefined) this.setSeed(opts.seed);
+    if (opts && opts.difficulty !== undefined) this.setDifficulty(opts.difficulty);
     this.scores = { blue: 0, red: 0 };
     this.roundNumber = 1;
     this.blueSide = 'attack';
@@ -274,10 +349,22 @@ export class Game {
     this.halfSwapFlag = false;
     this.lastRoundSummary = null;
     this.matchEndInfo = null;
+    this.roundHistory = [];
     this.timer = 0;
+    // Reset the match clock so seeded matches are reproducible: several bot
+    // decisions mix Math.floor(game.time) into their RNG keys.
+    this.time = 0;
+    this._roundTrack = this._blankRoundTrack();
     for (const a of this.allAgents) {
       a.money = ECONOMY.START_MONEY; a.kills = 0; a.deaths = 0;
       a.roundKills = 0; a.roundKillReward = 0;
+      a.stats = this._blankStats();
+    }
+    for (const b of this.bots) {
+      const isAlly = b.team === 'blue';
+      this._rollBotPersonality(b, isAlly, 0, b.team);
+      b._baseSkill = { reactionMul: b.reactionMul, aimErrMul: b.aimErrMul, turnRate: b.turnRate };
+      this._applyDifficultyToBot(b);
     }
     this.startRound();
   }
@@ -289,9 +376,13 @@ export class Game {
     a.ammo = { primary: null, pistol: { mag: WEAPONS.p9.mag, reserve: WEAPONS.p9.reserve } };
     a.roundKills = 0; a.roundKillReward = 0; a.roundIncomeSummary = []; a.roundIncomeTotal = 0;
     a.roundDealt = 0; a.roundShots = 0; a.roundDamage = 0; a.damageTakenThisRound = 0;
+    a.roundHeadshots = 0; a.roundHits = 0; a.roundFirstBlood = false;
+    a.roundMultikill = 0; a.roundKillTimes = [];
+    a.roundDistinctKills = new Set();
     a.defusing = false; a.action = null; a._defuseTick = 0;
     a.roundKillsLog = [];
     a.vx = 0; a.vz = 0; a.pitch = 0;
+    a._lastPurchase = null;
   }
 
   startRound() {
@@ -312,8 +403,12 @@ export class Game {
     this.world.bombGlowMat.opacity = 0;
     this.world.setBarriersVisible(true);
     this.buyMenuOpen = false; this.buyNotice = null;
+    this.buyPhaseEnded = false;
+    this._firstBloodDone = false;
+    this._clutchArmed = false;
 
     for (const a of this.allAgents) this._resetAgentForRound(a);
+    this._roundTrack = this._blankRoundTrack();
 
     const blueSide = this.blueSide;
     const redSide = otherSide(blueSide);
@@ -374,6 +469,7 @@ export class Game {
     this.phase = 'live';
     this.timer = ROUND_TIME;
     this.buyMenuOpen = false;
+    this.buyPhaseEnded = true;
     this.world.setBarriersVisible(false);
     this.audio.phaseStart();
     this.hud?.onPhaseLive();
@@ -397,13 +493,16 @@ export class Game {
   }
   buyMenuMove(dir) {
     const n = BUY_CATEGORIES.length;
-    this.buyCategory = (this.buyCategory + dir + n) % n;
+    const step = Number.isFinite(dir) ? Math.trunc(dir) : 0;
+    this.buyCategory = ((this.buyCategory + step) % n + n) % n;
     this.buyNotice = null;
     this.audio.uiClick();
   }
   buyMenuSelect(num) {
+    const n = Number(num);
+    if (!Number.isInteger(n) || n < 1) return;
     const cat = BUY_CATEGORIES[this.buyCategory];
-    const id = cat.items[num - 1];
+    const id = cat.items[n - 1];
     if (!id) return;
     const res = this.buyItem(this.player, id);
     if (!res.ok) {
@@ -413,9 +512,12 @@ export class Game {
   }
 
   canBuy(agent, id) {
+    if (!agent || typeof id !== 'string') return { ok: false, reason: '无效请求' };
     const side = this.sideOf(agent.team);
-    const wpn = WEAPONS[id], eq = EQUIPMENT[id], gn = GRENADES[id];
-    if (this.phase !== 'buy') return { ok: false, reason: '不在购买阶段' };
+    const wpn = Object.prototype.hasOwnProperty.call(WEAPONS, id) ? WEAPONS[id] : null;
+    const eq = Object.prototype.hasOwnProperty.call(EQUIPMENT, id) ? EQUIPMENT[id] : null;
+    const gn = Object.prototype.hasOwnProperty.call(GRENADES, id) ? GRENADES[id] : null;
+    if (this.phase !== 'buy' || this.buyPhaseEnded) return { ok: false, reason: '不在购买阶段' };
     if (!agent.alive) return { ok: false, reason: '已阵亡' };
     if (wpn) {
       if (id === 'p9') return { ok: false, owned: true, price: 0, name: wpn.name };
@@ -456,20 +558,27 @@ export class Game {
     const wpn = WEAPONS[id];
     if (wpn) {
       if (wpn.cls === 'pistol') {
+        const prev = agent.pistol, prevAmmo = agent.ammo.pistol;
         agent.pistol = id;
         agent.ammo.pistol = { mag: wpn.mag, reserve: wpn.reserve };
+        agent._lastPurchase = { kind: 'pistol', id, prev, prevAmmo, price: chk.price };
         if (agent.isPlayer) this.selectPlayerSlot('pistol', null, { fromBuy: true, force: true });
       } else {
+        const prev = agent.primary, prevAmmo = agent.ammo.primary;
         agent.primary = id;
         agent.ammo.primary = { mag: wpn.mag, reserve: wpn.reserve };
+        agent._lastPurchase = { kind: 'primary', id, prev, prevAmmo, price: chk.price };
         if (agent.isPlayer) this.selectPlayerSlot('primary', null, { fromBuy: true, force: true });
       }
     } else if (id === 'armor') {
       agent.armor = 100;
+      agent._lastPurchase = { kind: 'armor', id, price: chk.price };
     } else if (id === 'kit') {
       agent.kit = true;
+      agent._lastPurchase = { kind: 'kit', id, price: chk.price };
     } else if (GRENADES[id]) {
       agent.nades[id] = (agent.nades[id] || 0) + 1;
+      agent._lastPurchase = { kind: 'nade', id, price: chk.price };
     }
     if (agent.isPlayer) {
       agent.boughtAnything = true;
@@ -479,10 +588,49 @@ export class Game {
     return { ok: true, price: chk.price, name: chk.name, item: id };
   }
 
+  // Undo the player's most recent purchase (only valid in the same buy phase).
+  // Weapons refund the full price and restore the previous slot contents;
+  // armor / kit / grenades refund their full price and are removed.
+  refundLastBuy() {
+    if (this.phase !== 'buy' || this.buyPhaseEnded) return { ok: false, reason: '不在购买阶段' };
+    const p = this.player;
+    const lp = p._lastPurchase;
+    if (!lp) return { ok: false, reason: '没有可撤销的购买' };
+    p.money = Math.min(ECONOMY.MAX_MONEY, p.money + lp.price);
+    if (lp.kind === 'primary' || lp.kind === 'pistol') {
+      if (lp.kind === 'primary') {
+        p.primary = lp.prev; p.ammo.primary = lp.prevAmmo;
+        if (!p.primary && p.activeSlot === 'primary') this.selectPlayerSlot('pistol', null, { fromBuy: true, force: true });
+      } else {
+        p.pistol = lp.prev; p.ammo.pistol = lp.prevAmmo;
+        if (p.activeSlot === 'pistol') this.selectPlayerSlot('pistol', null, { fromBuy: true, force: true });
+      }
+    } else if (lp.kind === 'armor') p.armor = 0;
+    else if (lp.kind === 'kit') p.kit = false;
+    else if (lp.kind === 'nade') p.nades[lp.id] = Math.max(0, (p.nades[lp.id] || 0) - 1);
+    p._lastPurchase = null;
+    p.boughtAnything = true;
+    this.audio.uiClick();
+    this.buyNotice = { text: `已撤销购买  +${fmtMoney(lp.price)}`, ok: true, t: this.time };
+    return { ok: true, price: lp.price, item: lp.id };
+  }
+
+  // Apply the active difficulty preset to a bot's base multipliers. Called at
+  // match start and whenever the preset changes (menu only in UI).
+  _applyDifficultyToBot(b) {
+    const d = this.getDifficulty();
+    const base = b._baseSkill || (b._baseSkill = {
+      reactionMul: b.reactionMul, aimErrMul: b.aimErrMul, turnRate: b.turnRate,
+    });
+    b.reactionMul = base.reactionMul * d.reactionMul;
+    b.aimErrMul = base.aimErrMul * d.aimErrMul;
+    b.turnRate = base.turnRate * d.turnMul;
+  }
+
   // ---------------------------------------------------------------- player actions
   getPlayerActiveItem() {
     const p = this.player;
-    if (p.activeSlot === 'primary') return p.primary ? WEAPONS[p.primary] : null;
+    if (p.activeSlot === 'primary') return p.primary ? (WEAPONS[p.primary] || null) : null;
     if (p.activeSlot === 'pistol') return WEAPONS[p.pistol] || WEAPONS.p9;
     if (p.activeSlot === 'knife') return WEAPONS.knife;
     return null;
@@ -520,6 +668,9 @@ export class Game {
     p.scoped = false;
     p.activeSlot = slot;
     p.activeNade = slot === 'grenade' ? nadeType : null;
+    // Recoil accumulated from a previous weapon must not snap the camera back
+    // after switching, so settle it immediately.
+    p.recoilAccumPitch = 0; p.recoilAccumYaw = 0;
     p.equipTimer = opts.fromBuy ? 0.22 : 0.34;
     p.spreadBloom = 0;
     p.fireTimer = Math.max(p.fireTimer, 0.08);
@@ -618,12 +769,18 @@ export class Game {
     spread += p.spreadBloom;
     const pellets = weapon.pellets || 1;
     const muzzle = this.calcMuzzle(origin, dir, p.yaw, p.pitch);
+    let anyHit = false;
     for (let i = 0; i < pellets; i++) {
       const dd = spreadDir(dir, spread);
       const res = this.fireHitscan(p, weapon, origin.x, origin.y, origin.z, dd.x, dd.y, dd.z);
+      if (res.target) anyHit = true;
       if (i === 0 || (pellets > 1 && i % 3 === 1)) {
         this.effects.tracer(muzzle, res.endPoint, 0xffe2a8, pellets > 1 ? 0.008 : 0.013);
       }
+    }
+    if (anyHit) {
+      p.roundHits = (p.roundHits || 0) + 1;
+      p.stats.shotsHit++;
     }
     ammo.mag--;
     p.spreadBloom = Math.min(weapon.bloomMax, p.spreadBloom + weapon.bloom);
@@ -635,6 +792,7 @@ export class Game {
     p.fireTimer = 60 / weapon.rpm;
     p.lastShotTime = this.time;
     p.roundShots++;
+    p.stats.shotsFired++;
     if (weapon.boltTime) {
       p.boltTimer = weapon.boltTime;
       p.scoped = false;
@@ -771,8 +929,11 @@ export class Game {
   }
 
   damageAgent(target, raw, attacker, weapon, opts = {}) {
-    if (!target.alive) return 0;
+    if (!target || !target.alive) return 0;
     if (this.phase !== 'live' && this.phase !== 'planted') return 0;
+    if (!Number.isFinite(raw) || raw <= 0) return 0;
+    // Defensive: never let negative or NaN hp leak into later checks.
+    raw = Math.min(raw, MAX_HP * 4);
     let dmg = raw;
     const noArmor = opts.noArmor || opts.headshot;
     if (!noArmor && target.armor > 0) {
@@ -780,9 +941,14 @@ export class Game {
       target.armor -= absorbed;
       dmg -= absorbed;
     }
+    if (target.armor < 0) target.armor = 0;
     target.hp -= dmg;
     target.damageTakenThisRound = (target.damageTakenThisRound || 0) + dmg;
-    if (attacker && attacker !== target) attacker.roundDamage = (attacker.roundDamage || 0) + dmg;
+    if (target.stats) target.stats.damageTaken += dmg;
+    if (attacker && attacker !== target) {
+      attacker.roundDamage = (attacker.roundDamage || 0) + dmg;
+      if (attacker.stats) attacker.stats.damageDealt += dmg;
+    }
     if (target.isPlayer) {
       this.audio.hurt(dmg);
       const p = target;
@@ -792,7 +958,7 @@ export class Game {
       const sx = area && opts.point ? opts.point.x : (attacker ? attacker.x : p.x + Math.sin(p.yaw) * 5);
       const sz = area && opts.point ? opts.point.z : (attacker ? attacker.z : p.z + Math.cos(p.yaw) * 5);
       if (!opts.silent) this.hud?.onPlayerDamaged(dmg, sx, sz, opts.source || 'bullet');
-      if (!target.alive) return dmg;
+      if (target.hp > 0) return dmg;
     } else if (target.ai && attacker && attacker !== target) {
       target.ai.hurtAt = this.time;
       target.ai.hurtFrom = { x: attacker.x, z: attacker.z, id: attacker.id };
@@ -809,6 +975,7 @@ export class Game {
     if (this.bomb.defuserId === victim.id) this.cancelDefuse(victim);
     victim.alive = false; victim.hp = 0; victim.deaths++;
     victim.action = null;
+    if (victim.stats) victim.stats.deaths++;
     if (!victim.isPlayer) {
       if (victim.ai) {
         victim.ai.planting = false; victim.ai.plantTimer = 0;
@@ -824,14 +991,60 @@ export class Game {
       this.audio.death();
       this.viewmodel.cancelReload();
     }
-    let weaponName = weapon ? weapon.short : (source === 'fire' ? '燃烧瓶' : source === 'he' ? '高爆手雷' : '环境');
+    // Track first blood / player death statistics for the round.
+    const track = this._roundTrack;
+    let weaponName = weapon ? weapon.short : (source === 'fire' ? '燃烧瓶' : source === 'he' ? '高爆手雷' : source === 'explosion' ? '炸弹' : '环境');
     let reward = 0;
+    let firstBlood = false;
+    let multikill = 0;
+    let isAce = false;
     if (killer && killer !== victim) {
       killer.kills++;
       killer.roundKills = (killer.roundKills || 0) + 1;
+      if (headshot && killer.stats) killer.stats.headshots++;
       reward = (source === 'fire' || source === 'he' || !weapon) ? 300 : weapon.killReward;
       killer.roundKillReward = (killer.roundKillReward || 0) + reward;
       killer.money = Math.min(ECONOMY.MAX_MONEY, killer.money + reward);
+      if (killer.stats) {
+        killer.stats.moneyEarned += reward;
+        const wk = weapon ? weapon.id : (source === 'fire' ? 'molotov' : source === 'he' ? 'he' : 'other');
+        killer.stats.killsByWeapon[wk] = (killer.stats.killsByWeapon[wk] || 0) + 1;
+      }
+      // First blood: first elimination of the round.
+      if (!this._firstBloodDone) {
+        this._firstBloodDone = true;
+        firstBlood = true;
+        killer.roundFirstBlood = true;
+        if (killer.stats) killer.stats.firstBloods++;
+      }
+      // Multi-kill chain: kills within MULTIKILL_WINDOW seconds of each other.
+      killer.roundKillTimes = pruneKillTimes(killer.roundKillTimes || [], this.time, MULTIKILL_WINDOW);
+      killer.roundKillTimes.push(this.time);
+      const chain = chainLength(killer.roundKillTimes, this.time, MULTIKILL_WINDOW);
+      const prevBest = killer.roundMultikill || 0;
+      if (chain > prevBest) {
+        killer.roundMultikill = chain;
+        if (chain >= 2 && killer.stats) killer.stats.multiKills++;
+      }
+      if (chain >= 2) {
+        multikill = chain;
+        if (killer.isPlayer) track.multiBest = Math.max(track.multiBest, chain);
+      }
+      // ACE: one player eliminates every enemy on the team in a round.
+      if (killer.roundDistinctKills) {
+        killer.roundDistinctKills.add(victim.id);
+        const enemyCount = this.allAgents.filter(a => a.team === victim.team).length;
+        if (killer.roundDistinctKills.size >= Math.min(ACE_KILLS, enemyCount)) {
+          isAce = true;
+          killer.stats.aces++;
+        }
+      }
+    }
+    if (victim.isPlayer) {
+      track.playerDeaths++;
+    } else if (killer && killer.isPlayer) {
+      track.playerKills++;
+      if (headshot) track.playerHeadshots++;
     }
     const entry = {
       killerName: killer && killer !== victim ? killer.name : '环境',
@@ -843,13 +1056,23 @@ export class Game {
       playerKill: !!(killer && killer.isPlayer),
       playerDeath: victim.isPlayer,
       reward, t: this.time,
+      firstBlood, multikill, multikillLabel: multikill ? (MULTIKILL_LABELS[multikill] || `${multikill} 连杀`) : null,
+      ace: isAce,
     };
     this.hud?.onKill(entry);
+    // Arm the clutch flag once the player becomes the last teammate standing
+    // against two or more opponents (it stays armed until the round ends).
+    if (this.player.alive && !this._clutchArmed &&
+        this.aliveCount('blue') === 1 && this.aliveCount('red') >= 2) {
+      this._clutchArmed = true;
+    }
     // AI reactions to the death
     if (this.phase === 'planted' && !victim.isPlayer && victim.ai && victim.ai.isBotDefuser) {
       Bots.onBotDefuserLost(this, victim);
     }
     if (this.phase === 'live' || this.phase === 'planted') Bots.ensurePlanter(this);
+    // If the bomb was planted and the last attacker died, the round continues
+    // (defenders must still defuse). checkRoundState handles elimination.
   }
 
   // ---------------------------------------------------------------- bomb
@@ -861,7 +1084,8 @@ export class Game {
     const b = this.bomb;
     b.planted = true; b.x = p.x; b.z = p.z; b.site = realSite;
     b.timer = BOMB_TIME; b.beepTimer = 0.05; b.plantedAt = this.time;
-    b.planterName = agent.name; b.planterTeam = agent.team;
+    b.planterName = agent.name; b.planterTeam = agent.team; b.planterId = agent.id;
+    if (agent.stats) agent.stats.plants++;
     b.defuseProgress = 0; b.defuserId = null; b.defuserName = null;
     b.defuseTotal = DEFUSE_TIME;
     b.exploded = false; b.defused = false; b.ledTimer = 0; b.ledOn = false;
@@ -916,6 +1140,7 @@ export class Game {
       b.defuseProgress = b.defuseTotal;
       b.defused = true;
       agent.defusing = false;
+      if (agent.stats) agent.stats.defuses++;
       this.endRound(this.defendingTeam(), 'defuse', agent);
     }
     return b.defuseProgress;
@@ -1197,8 +1422,16 @@ export class Game {
         return;
       }
     }
+    // Update grenades BEFORE bot perception so explosions, flashbangs and
+    // smoke clouds that detonate on this frame are visible to AI immediately
+    // rather than one tick late.
     this.updateSmokes(dt);
     this.updateFires(dt);
+    if (this.phase !== 'live' && this.phase !== 'planted') {
+      for (const b of this.bots) Bots.updateBot(b, this, dt);
+      return;
+    }
+    this.updateGrenades(dt);
     if (this.phase !== 'live' && this.phase !== 'planted') {
       for (const b of this.bots) Bots.updateBot(b, this, dt);
       return;
@@ -1213,11 +1446,8 @@ export class Game {
       if (this.phase !== 'live' && this.phase !== 'planted') break;
     }
     if (this.phase === 'live' || this.phase === 'planted') {
-      this.updateGrenades(dt);
-      if (this.phase === 'live' || this.phase === 'planted') {
-        this.updateSpectate(dt);
-        this.checkRoundState();
-      }
+      this.updateSpectate(dt);
+      this.checkRoundState();
     }
     if (this.phase === 'roundEnd') {
       for (const b of this.bots) Bots.updateBot(b, this, dt);
@@ -1360,7 +1590,7 @@ export class Game {
     // defusing
     if (this.phase === 'planted' && side === 'defend') {
       const b = this.bomb;
-      const near = Math.hypot(p.x - b.x, p.z - b.z) <= 1.65;
+      const near = Math.hypot(p.x - b.x, p.z - b.z) <= DEFUSE_RANGE;
       if (near && holdingStill) {
         if (!p.action || p.action.type !== 'defuse') {
           if (p.reloading) { p.reloading = false; p.reloadTimer = 0; this.viewmodel.cancelReload(); }
@@ -1393,6 +1623,12 @@ export class Game {
     }
   }
 
+  // MVP of the round: winning team player with the highest score (kills*2 +
+  // damage/100 + plants/defuses + objective bonus). Returns the agent or null.
+  _computeRoundMvp(winnerTeam, extraAgent, reason) {
+    return pickMvp(this.allAgents, winnerTeam, { reason, extraAgent, bomb: this.bomb });
+  }
+
   endRound(winnerTeam, reason, extraAgent = null) {
     if (this.phase !== 'live' && this.phase !== 'planted') return;
     const attackerTeam = this.attackingTeam(), defenderTeam = this.defendingTeam();
@@ -1402,6 +1638,24 @@ export class Game {
     this.scores[winnerTeam]++;
     this.lossStreak[winnerTeam] = 0;
     this.lossStreak[loser] = Math.min(8, this.lossStreak[loser] + 1);
+
+    // Track player round stats (damage / shots / hits) for the summary card.
+    const track = this._roundTrack;
+    const player = this.player;
+    track.playerDamage = player.roundDamage || 0;
+    track.playerShots = player.roundShots || 0;
+    track.playerHits = player.roundHits || 0;
+    const mvp = this._computeRoundMvp(winnerTeam, extraAgent, reason);
+    if (mvp && mvp.stats) mvp.stats.mvps++;
+    // Clutch: the player won the round as the last surviving member of their
+    // team while at least two opponents were still alive at that moment.
+    const playerClutch = isClutch({ playerTeam: this.player.team, winnerTeam, playerAlive: this.player.alive, armed: this._clutchArmed });
+    if (playerClutch && this.player.stats) this.player.stats.clutches++;
+    for (const a of this.allAgents) {
+      if (a.stats) {
+        if (a.team === winnerTeam) a.stats.roundWins++; else a.stats.roundLosses++;
+      }
+    }
 
     // Economy
     for (const a of this.allAgents) {
@@ -1421,7 +1675,7 @@ export class Game {
       if (!a.isPlayer && a.ai) { a.ai.planting = false; a.ai.plantTimer = 0; a.ai.defusing = false; }
     }
     // cleanup
-    this.buyMenuOpen = false; this.buyNotice = null;
+    this.buyMenuOpen = false; this.buyNotice = null; this.buyPhaseEnded = true;
     const p = this.player;
     p.input.fireHeld = false; p.input.use = false; p.fireHeld = false;
     p.action = null; p.scoped = false;
@@ -1456,7 +1710,23 @@ export class Game {
       killReward: p.roundKillReward, kills: p.roundKills,
       matchOver, matchPoint: this.scores[winnerTeam] >= SCORE_TO_WIN - 1,
       scoreToWin: SCORE_TO_WIN,
+      mvp: mvp ? { id: mvp.id, name: mvp.name, team: mvp.team, kills: mvp.roundKills, damage: Math.round(mvp.roundDamage || 0) } : null,
+      playerClutch,
+      playerStats: {
+        kills: track.playerKills, deaths: track.playerDeaths, damage: Math.round(track.playerDamage),
+        headshots: track.playerHeadshots, multiBest: track.multiBest,
+        shots: track.playerShots, hits: track.playerHits,
+      },
+      firstBlood: this._firstBloodDone === true && this.player.roundFirstBlood === true,
+      planted: wasPlanted, site: this.bomb.site,
     };
+    this.roundHistory.push({
+      roundNumber: this.roundNumber, winnerTeam, reason, blueSide: this.blueSide,
+      scores: { blue: this.scores.blue, red: this.scores.red },
+      mvp: summary.mvp ? summary.mvp.name : null,
+      playerKills: track.playerKills, playerDeaths: track.playerDeaths,
+      playerWon, planted: wasPlanted, site: this.bomb.site,
+    });
     this.roundEndTimer = 5.6;
     this.roundEndInfo = summary;
     this.lastRoundSummary = summary;
@@ -1483,16 +1753,46 @@ export class Game {
     const winnerTeam = this.scores.blue >= SCORE_TO_WIN ? 'blue' : 'red';
     this.world.setBarriersVisible(false);
     this.clearGrenades();
+    const scoreboard = this.getScoreboard();
+    const playerRow = scoreboard.find(r => r.id === this.player.id);
     const info = {
       winnerTeam, playerWon: winnerTeam === 'blue',
       scoreBlue: this.scores.blue, scoreRed: this.scores.red,
       playerKills: this.player.kills, playerDeaths: this.player.deaths,
       roundsPlayed: this.roundNumber,
       scoreToWin: SCORE_TO_WIN,
+      difficulty: this.difficulty,
+      playerStats: playerRow ? { ...playerRow } : null,
+      mvp: scoreboard.length ? { ...scoreboard[0] } : null,
+      scoreboard,
+      history: this.roundHistory.slice(),
     };
     this.matchEndInfo = info;
     this.hud?.onMatchEnd(info);
     this.audio.matchEnd(info.playerWon);
+  }
+
+  // Aggregated per-agent scoreboard sorted by impact score. Used by the match
+  // end overlay and available to tests / tooling.
+  getScoreboard() {
+    const rows = this.allAgents.map((a) => {
+      const s = a.stats || this._blankStats();
+      const score = impactScore(s);
+      return {
+        id: a.id, name: a.name, team: a.team, isPlayer: !!a.isPlayer,
+        kills: a.kills, deaths: a.deaths, assists: 0,
+        kd: kdRatio(a.kills, a.deaths),
+        headshots: s.headshots, damageDealt: Math.round(s.damageDealt), damageTaken: Math.round(s.damageTaken),
+        shotsFired: s.shotsFired, shotsHit: s.shotsHit,
+        accuracy: accuracyPct(s.shotsHit, s.shotsFired),
+        plants: s.plants, defuses: s.defuses, firstBloods: s.firstBloods, clutches: s.clutches,
+        aces: s.aces, multiKills: s.multiKills, mvps: s.mvps,
+        moneyEarned: s.moneyEarned, score,
+        killsByWeapon: { ...s.killsByWeapon },
+      };
+    });
+    rows.sort((x, y) => y.score - x.score || y.kills - x.kills || x.deaths - y.deaths);
+    return rows;
   }
 }
 

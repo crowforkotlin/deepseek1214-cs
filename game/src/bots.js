@@ -7,8 +7,15 @@ import * as THREE from 'three';
 import { WEAPONS, GRENADES, DIFFICULTY, PLANT_TIME, CHAR_RADIUS } from './config.js';
 import {
   findPath, findSpotNear, losClear, moveCircle, siteAt, faceYaw, SITES,
-  DEFEND_POSTS, SPAWN_BOUNDS, collidesCircle,
+  DEFEND_POSTS, SPAWN_BOUNDS, collidesCircle, raycastWorld,
 } from './map.js';
+
+// Difficulty preset for the active match (falls back to veteran defaults so
+// unit tests that construct bots without a Game still work).
+function presetOf(game) {
+  return (game && typeof game.getDifficulty === 'function' && game.getDifficulty()) || null;
+}
+const DEFAULT_PRESET = { reactionMul: 1, aimErrMul: 1, turnMul: 1, settleMul: 1, burstMul: 1, nadeChance: 0.8 };
 
 const DEFEND_FLEX = { x: 35, z: 15, yaw: Math.PI, name: '中路' };
 // Planned approach routes (cell centres) so attackers use the map's real lanes
@@ -111,6 +118,12 @@ export function setupRoundAgent(bot, game) {
     speed: 0,
     postArrived: false,
     escapeTimer: 0,
+    retreatTimer: 0,
+    retreatCooldown: 0,
+    retreatFrom: null,
+    retreatSpot: null,
+    retreatPrevGoal: null,
+    retreatPrevState: 'advance',
   };
   bot.ai = ai;
   bot.yaw = SPAWN_BOUNDS[side].yaw;
@@ -471,6 +484,96 @@ function botLookDir(bot) {
   return { x: -Math.sin(bot.yaw), z: -Math.cos(bot.yaw) };
 }
 
+// Direction toward the next waypoint on the bot's current path, advancing
+// past waypoints that have been reached. Returns null when no path remains.
+function steerAlongPath(bot, game, dt) {
+  const ai = bot.ai;
+  if (!ai.goal) return null;
+  ai.repathTimer -= dt;
+  // Skip reached waypoints, then repath if the list is exhausted but the
+  // goal has not actually been reached (mirrors followPath's behaviour so a
+  // bot steering during combat never stalls on a consumed path).
+  while (ai.pathIdx < ai.path.length) {
+    const wp = ai.path[ai.pathIdx];
+    if (Math.hypot(wp.x - bot.x, wp.z - bot.z) < 0.55) { ai.pathIdx++; continue; }
+    break;
+  }
+  if (ai.pathIdx >= ai.path.length) {
+    const dGoal = distTo(bot, ai.goal.x, ai.goal.z);
+    if (dGoal <= 0.9) return null;
+    // Throttle repaths: a bot steering through combat re-evaluates its route
+    // at most every 0.6s so an unreachable goal cannot trigger A* every tick.
+    if (ai.repathTimer <= 0) {
+      ai.path = findPath(bot.x, bot.z, ai.goal.x, ai.goal.z, CHAR_RADIUS);
+      ai.pathIdx = 0; ai.repathTimer = 0.6;
+    }
+    if (ai.pathIdx >= ai.path.length) return null;
+  }
+  const wp = ai.path[ai.pathIdx];
+  const dx = wp.x - bot.x, dz = wp.z - bot.z;
+  const d = Math.hypot(dx, dz);
+  if (d < 1e-4) return null;
+  return { x: dx / d, z: dz / d };
+}
+
+// ---------------------------------------------------------------------------
+// Cover-aware combat helpers
+// ---------------------------------------------------------------------------
+// A spot (x,z) gives cover from an enemy at (ex,ez) when a ray at chest height
+// from the enemy to the spot is blocked by world geometry.
+function isCoveredFrom(x, z, ex, ez) {
+  const dx = x - ex, dz = z - ez;
+  const len = Math.hypot(dx, dz);
+  if (len < 1.5) return false;
+  const r = raycastWorld(ex, 1.45, ez, dx / len, 0, dz / len, len);
+  return r.hit && r.t < len - 0.25;
+}
+
+// Choose a strafe direction (+1 = right of the enemy->bot axis, -1 = left)
+// that moves toward a position with cover from the enemy. Returns 0 if
+// neither side looks better.
+function pickCoverStrafeSide(bot, target) {
+  const dx = target.x - bot.x, dz = target.z - bot.z;
+  const d = Math.hypot(dx, dz) || 1;
+  const px = -dz / d, pz = dx / d;
+  const probe = 2.6;
+  // A probe point inside a wall is not useful cover: the bot cannot walk there.
+  const rx = bot.x + px * probe, rz = bot.z + pz * probe;
+  const lx = bot.x - px * probe, lz = bot.z - pz * probe;
+  const rightCovered = !collidesCircle(rx, rz, CHAR_RADIUS) && isCoveredFrom(rx, rz, target.x, target.z);
+  const leftCovered = !collidesCircle(lx, lz, CHAR_RADIUS) && isCoveredFrom(lx, lz, target.x, target.z);
+  if (rightCovered && !leftCovered) return 1;
+  if (leftCovered && !rightCovered) return -1;
+  return 0;
+}
+
+// Find a nearby spot that breaks line of sight from a threat direction and is
+// reachable on foot. Returns { x, z } or null.
+function findRetreatSpot(bot, game, threatX, threatZ) {
+  let best = null, bestScore = -Infinity;
+  for (let k = 0; k < 12; k++) {
+    const ang = (k / 12) * Math.PI * 2 + bot.seed * 0.7;
+    for (const dist of [2.6, 4.2]) {
+      const x = bot.x + Math.cos(ang) * dist;
+      const z = bot.z + Math.sin(ang) * dist;
+      if (collidesCircle(x, z, CHAR_RADIUS + 0.05)) continue;
+      if (game.isPointInFire && game.isPointInFire(x, z)) continue;
+      // The spot must not be visible from the threat position.
+      const dx = threatX - x, dz = threatZ - z;
+      const len = Math.hypot(dx, dz);
+      if (len < 2) continue;
+      const hit = raycastWorld(x, 1.2, z, dx / len, 0, dz / len, len);
+      const covered = hit.hit && hit.t < len - 0.4;
+      if (!covered) continue;
+      // Prefer cover that is close and away from the threat.
+      const away = (x - bot.x) * (bot.x - threatX) + (z - bot.z) * (bot.z - threatZ);
+      const score = -dist * 0.6 + away * 0.05;
+      if (score > bestScore) { bestScore = score; best = { x, z }; }
+    }
+  }
+  return best;
+}
+
 // ---------------------------------------------------------------------------
 // Perception & aiming
 // ---------------------------------------------------------------------------
@@ -502,11 +605,12 @@ function updatePerception(bot, game, dt) {
   if (best) {
     if (ai.visibleTargetId !== best.id) {
       ai.visibleTargetId = best.id;
+      const preset = presetOf(game) || DEFAULT_PRESET;
       ai.reactionDelay = (DIFFICULTY.reactionMin + Math.random() * (DIFFICULTY.reactionMax - DIFFICULTY.reactionMin)) * (bot.reactionMul || 1);
       ai.reactionTimer = ai.reactionDelay;
       ai.settleT = 0;
       ai.burstLeft = 0;
-      ai.burstCooldown = 0.32 + Math.random() * 0.3; // extra beat to settle before the first burst
+      ai.burstCooldown = (0.32 + Math.random() * 0.3) * preset.settleMul; // extra beat to settle before the first burst
       ai.noisePhase = Math.random() * 20;
       ai.trackId = null;
     }
@@ -549,9 +653,12 @@ function updateAimAtTarget(bot, game, target, dt) {
   const trueYaw = Math.atan2(-dx, -dz);
   const truePitch = Math.atan2(ai.trackY - 1.5, Math.max(0.4, dist));
   // smooth noise wobble (decays as the bot settles on target)
-  let amp = DIFFICULTY.aimErrorSettle + (DIFFICULTY.aimErrorStart - DIFFICULTY.aimErrorSettle) * Math.exp(-DIFFICULTY.aimErrorDecay * ai.settleT);
+  const preset = presetOf(game) || DEFAULT_PRESET;
+  let amp = DIFFICULTY.aimErrorSettle + (DIFFICULTY.aimErrorStart - DIFFICULTY.aimErrorSettle) * Math.exp(-DIFFICULTY.aimErrorDecay * ai.settleT * preset.settleMul);
   const weapon = botGun(bot);
   if (weapon.cls === 'sniper') amp *= 0.55;
+  // bot.aimErrMul already includes the difficulty preset scaling applied in
+  // Game._applyDifficultyToBot, so it is not multiplied again here.
   amp *= (bot.aimErrMul || 1);
   ai.noisePhase += dt * (2.3 + (bot.seed % 5) * 0.11);
   const ph = ai.noisePhase;
@@ -624,18 +731,24 @@ function maybeThrowGrenade(bot, game) {
   // Pick a grenade
   const owned = ['flash', 'he', 'molotov', 'smoke'].filter(n => (bot.nades?.[n] || 0) > 0);
   if (!owned.length) return;
+  const preset = presetOf(game) || DEFAULT_PRESET;
+  if (Math.random() > preset.nadeChance) return;
   // teammate safety for flash & HE
   let allyNear = false;
   for (const a of game.allAgents) {
     if (a === bot || !a.alive || a.team !== bot.team) continue;
     if (Math.hypot(a.x - tx, a.z - tz) < 7.5) { allyNear = true; break; }
   }
+  // Smoke is the right tool to break a defender's sightline on the bomb or
+  // when holding a choke point; avoid dropping smoke on top of a fire.
+  const inFireAtTarget = game.activeFires && game.activeFires.some(f => Math.hypot(f.x - tx, f.z - tz) < f.radius + 1.0);
+  const smokeUseful = !inFireAtTarget && (ai.side === 'defend' || game.phase === 'planted' || d >= 12);
   let type = null;
   for (const n of owned) {
     if (n === 'flash' && !allyNear && d >= 7 && d <= 18) { type = n; break; }
     if (n === 'he' && !allyNear && d >= 7.5 && d <= 21) { type = n; break; }
     if (n === 'molotov' && !allyNear && d >= 8 && d <= 20) { type = n; break; }
-    if (n === 'smoke' && d >= 9 && d <= 26 && (ai.side === 'defend' || game.phase === 'planted')) { type = n; break; }
+    if (n === 'smoke' && smokeUseful && d >= 9 && d <= 26) { type = n; break; }
   }
   if (!type) return;
   const look = botLookDir(bot);
@@ -651,7 +764,7 @@ function maybeThrowGrenade(bot, game) {
   const vy = (0.08 - oy + 0.5 * g * T * T) / T;
   game.throwGrenade(bot, type, { x: ox, y: oy, z: oz }, { x: vx, y: vy, z: vz });
   bot.nades[type]--;
-  ai.nadeCooldown = 6.5 + Math.random() * 5;
+  ai.nadeCooldown = (6.5 + Math.random() * 5) / Math.max(0.6, preset.nadeChance);
 }
 
 // ---------------------------------------------------------------------------
@@ -705,6 +818,13 @@ export function updateBot(bot, game, dt) {
   const target = ai.visibleTargetId ? game.getAgent(ai.visibleTargetId) : null;
   const hasVisible = !!(target && target.alive);
   const targetRecent = !!(ai.targetId && game.time - ai.lastSeenTime < 4.5);
+  // A far-away target that is merely visible (e.g. across the map) must not
+  // abort planting / defusing: only a close threat or fresh incoming fire
+  // should break the action. Otherwise a distant peek makes bots oscillate
+  // between planting and fighting until the round times out.
+  const targetDist = hasVisible ? Math.hypot(target.x - bot.x, target.z - bot.z) : Infinity;
+  const threatNear = (hasVisible && targetDist < 14) ||
+    (game.time - ai.hurtAt < 0.6 && ai.hurtFrom && Math.hypot(ai.hurtFrom.x - bot.x, ai.hurtFrom.z - bot.z) < 22);
 
   // React to a fresh bomb plant
   if (game.phase === 'planted' && !ai.bombReacted) {
@@ -757,7 +877,7 @@ export function updateBot(bot, game, dt) {
     const b = game.bomb;
     const dBomb = distTo(bot, b.x, b.z);
     if (ai.defusing) {
-      if (hasVisible || dBomb > 1.9) {
+      if (threatNear || dBomb > 1.9) {
         game.cancelDefuse(bot); ai.defusing = false;
       } else {
         bot.speed = 0; bot.pitch = -0.55;
@@ -771,7 +891,7 @@ export function updateBot(bot, game, dt) {
         }
         return;
       }
-    } else if (dBomb <= 1.4 && !hasVisible) {
+    } else if (dBomb <= 1.4 && !threatNear) {
       if (game.startDefuse(bot)) {
         ai.defusing = true;
         bot.speed = 0; bot.pitch = -0.55;
@@ -788,7 +908,7 @@ export function updateBot(bot, game, dt) {
   // ---- Planting (attackers)
   if (game.phase === 'live' && ai.side === 'attack' && ai.isPlanter) {
     if (ai.planting) {
-      if (hasVisible) {
+      if (threatNear) {
         ai.planting = false; ai.plantTimer = 0;
       } else {
         ai.plantTimer += dt;
@@ -809,7 +929,7 @@ export function updateBot(bot, game, dt) {
         model.update(dt, { x: bot.x, z: bot.z, yaw: bot.yaw, pitch: bot.pitch, speed: 0, planting: true });
         return;
       }
-    } else if (!hasVisible && distTo(bot, ai.plantSpot.x, ai.plantSpot.z) <= 1.25 && siteAt(bot.x, bot.z)) {
+    } else if (!threatNear && siteAt(bot.x, bot.z) && distTo(bot, ai.plantSpot.x, ai.plantSpot.z) <= 1.25) {
       ai.planting = true; ai.plantTimer = 0;
       bot.speed = 0; bot.pitch = -0.48;
       model.update(dt, { x: bot.x, z: bot.z, yaw: bot.yaw, pitch: bot.pitch, speed: 0, planting: true });
@@ -818,11 +938,18 @@ export function updateBot(bot, game, dt) {
   }
 
   // ---- Combat
-  if (hasVisible && target) {
+  // A far-away visible enemy does not stop an attacker that is still on its
+  // route: the bot keeps advancing along its path and only engages at close
+  // range. Without this, a bot could strafe forever at the edge of its range
+  // against a distant target (e.g. an idle player in spawn) and never reach
+  // the site before the round clock expires.
+  const farTargetWhileAdvancing = hasVisible && target && ai.side === 'attack' &&
+    ai.state === 'advance' && (targetDist > 24 || (ai.isPlanter && game.phase === 'live' && targetDist > 14));
+  if (hasVisible && target && !farTargetWhileAdvancing) {
     // Aim first
     const aimInfo = updateAimAtTarget(bot, game, target, dt);
-    // Movement while fighting: strafe / keep range
-    let speed = 0, mdx = 0, mdz = 0;
+    // Movement while fighting: strafe / keep range, biased toward cover.
+    let speed = 0;
     const dx = target.x - bot.x, dz = target.z - bot.z;
     const d = Math.max(0.01, Math.hypot(dx, dz));
     const ux = dx / d, uz = dz / d;
@@ -832,10 +959,16 @@ export function updateBot(bot, game, dt) {
     ai.strafeTimer -= dt;
     if (ai.strafeTimer <= 0) {
       ai.strafeTimer = 0.45 + Math.random() * 0.75;
+      // Prefer the side that puts a solid object between us and the enemy.
+      const wantSide = pickCoverStrafeSide(bot, target);
       const r = Math.random();
-      ai.strafeDir = r < 0.42 ? 1 : r < 0.84 ? -1 : 0;
+      if (wantSide !== 0 && r < 0.62) ai.strafeDir = wantSide;
+      else ai.strafeDir = r < 0.42 ? 1 : r < 0.84 ? -1 : 0;
     }
     const reloading = ai.reloading;
+    // `escapeTimer` is set while fleeing fire and is NOT cleared when the
+    // bot leaves the fire; if the bot is still in fire, the escape block
+    // above already handles movement, so this branch must not freeze it.
     if (cls === 'sniper' && !reloading && d > 10 && d < 52) {
       // snipers plant their feet
       speed = 0;
@@ -848,13 +981,27 @@ export function updateBot(bot, game, dt) {
       if (d > wantMax) { fx += ux; fz += uz; }
       else if (d < wantMin) { fx -= ux; fz -= uz; }
       fx += px * strafe * 0.95; fz += pz * strafe * 0.95;
+      // Anti-stall: an attacker still advancing along its route keeps pushing
+      // toward the next waypoint while trading fire, instead of standing in
+      // place strafing forever against a far target. The same applies to the
+      // designated defuser once the bomb is planted: the clock is ticking, so
+      // pushing toward the bomb beats a prolonged long-range duel.
+      let pushing = false;
+      const mustPush = ai.side === 'attack'
+        ? (ai.isPlanter && game.phase === 'live' && distTo(bot, ai.plantSpot.x, ai.plantSpot.z) > 1.25) ||
+          (ai.state === 'advance' && ai.goal && (d > wantMax * 0.7 || (ai.isPlanter && game.phase === 'live')))
+        : (game.phase === 'planted' && ai.isBotDefuser && d > 6);
+      if (mustPush) {
+        if (!ai.goal && ai.plantSpot) ai.goal = { x: ai.plantSpot.x, z: ai.plantSpot.z };
+        const steer = steerAlongPath(bot, game, dt);
+        if (steer) { fx += steer.x * 1.15; fz += steer.z * 1.15; pushing = true; }
+      }
       const fl = Math.hypot(fx, fz);
       if (fl > 0.05) {
         fx /= fl; fz /= fl;
-        const spd = (reloading ? 3.6 : (cls === 'pistol' ? 3.4 : 2.9)) * weapon.moveSpeed;
+        const spd = (reloading ? 3.6 : (cls === 'pistol' ? 3.4 : 2.9)) * weapon.moveSpeed * (pushing ? 1.25 : 1);
         // avoid stepping into walls: test candidate
         const step = spd * dt;
-        const oldX = bot.x, oldZ = bot.z;
         const moved = moveWithSeparation(bot, game, fx, fz, spd, dt);
         if (moved < step * 0.3) ai.strafeDir = -ai.strafeDir || 1;
         bot.speed = moved;
@@ -868,7 +1015,9 @@ export function updateBot(bot, game, dt) {
     return;
   }
 
-  // ---- Reload if safe and low
+  // ---- Reload if safe and low. A retreating bot that is low on health
+  // breaks line of sight first and reloads behind cover instead of in the open.
+  const hpFrac = bot.hp / 100;
   if (!ai.reloading && (ammo.mag <= 0 || (ammo.mag < Math.ceil(weapon.mag * 0.25) && !targetRecent))) {
     tryReload(bot, game);
   }
@@ -882,6 +1031,54 @@ export function updateBot(bot, game, dt) {
     aimAtPoint(bot, ai.lastSeen.x, 1.15, ai.lastSeen.z, dt);
   } else if (ai.heardPos && game.time - ai.heardTime < 1.6) {
     aimAtPoint(bot, ai.heardPos.x, 1.3, ai.heardPos.z, dt, 0.8);
+  }
+
+  // ---- Low-health retreat: when hurt badly and no enemy is visible, fall
+  // back to a nearby spot that breaks the attacker's line of sight, then
+  // resume the objective after a short recovery window. A cooldown after each
+  // retreat prevents ping-ponging between advance and retreat in place.
+  ai.retreatCooldown = Math.max(0, ai.retreatCooldown - dt);
+  if (hpFrac < 0.32 && ai.blindTimer <= 0 && ai.retreatTimer <= 0 && ai.retreatCooldown <= 0 &&
+      !ai.planting && !ai.defusing && (game.phase === 'live' || game.phase === 'planted')) {
+    if (ai.hurtFrom && game.time - ai.hurtAt < 3.0) {
+      const cover = findRetreatSpot(bot, game, ai.hurtFrom.x, ai.hurtFrom.z);
+      if (cover) {
+        ai.retreatTimer = 3.0;
+        ai.retreatFrom = { x: ai.hurtFrom.x, z: ai.hurtFrom.z };
+        ai.retreatSpot = cover;
+        ai.retreatPrevGoal = ai.goal ? { ...ai.goal } : null;
+        ai.retreatPrevState = ai.state;
+        setGoal(bot, game, cover.x, cover.z, 'retreat');
+      }
+    }
+  }
+  if (ai.retreatTimer > 0) {
+    ai.retreatTimer -= dt;
+    if (ai.state === 'retreat') {
+      followPath(bot, game, dt, DIFFICULTY.moveSpeed * weapon.moveSpeed * 1.05);
+      const spot = ai.retreatSpot;
+      if (spot && distTo(bot, spot.x, spot.z) <= 0.8) {
+        // Reached cover: hold until recovered, then resume the previous plan.
+        ai.retreatTimer = Math.min(ai.retreatTimer, 1.2);
+      }
+      if (ai.retreatTimer <= 0) {
+        ai.retreatTimer = 0;
+        ai.retreatCooldown = 5.0;
+        ai.state = ai.retreatPrevState || 'advance';
+        if (ai.retreatPrevGoal) {
+          setGoal(bot, game, ai.retreatPrevGoal.x, ai.retreatPrevGoal.z, ai.state);
+        } else {
+          ai.state = 'advance';
+        }
+      }
+      simBotTimersExtras(bot, game, dt);
+      model.update(dt, { x: bot.x, z: bot.z, yaw: bot.yaw, pitch: bot.pitch, speed: bot.speed });
+      return;
+    }
+    // Timer running but state was changed by something else (e.g. bomb
+    // reaction) — drop the stale retreat marker instead of blocking new ones.
+    ai.retreatTimer = 0;
+    ai.retreatCooldown = 5.0;
   }
 
   // ---- Objective movement
@@ -1014,9 +1211,10 @@ function botFight(bot, game, target, dt, aimInfo, reloading) {
   ai.burstLeft--;
   if (ai.burstLeft <= 0) {
     ai.aimKick *= 0.55;
-    ai.burstCooldown = weapon.auto ? (0.36 + Math.random() * 0.4)
+    const preset = presetOf(game) || DEFAULT_PRESET;
+    ai.burstCooldown = (weapon.auto ? (0.36 + Math.random() * 0.4)
       : cls === 'sniper' ? 0.35 + Math.random() * 0.45
-      : 0.3 + Math.random() * 0.4;
+      : 0.3 + Math.random() * 0.4) * preset.burstMul;
   }
   ai.aimKick = Math.min(0.022, ai.aimKick + (cls === 'sniper' ? 0.003 : weapon.auto ? 0.0015 : 0.0035));
 }

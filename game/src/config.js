@@ -19,6 +19,15 @@ export const DEFUSE_KIT_TIME = 5;
 export const SCORE_TO_WIN = 5;
 export const HALF_ROUNDS = 4;
 
+// Interaction ranges / combat pacing constants shared by game logic and HUD.
+export const DEFUSE_RANGE = 1.65;       // metres from the bomb for the player to defuse
+export const TEAM_SIZE = 5;
+export const MULTIKILL_WINDOW = 4.0;    // seconds: kills chained inside this window count as a multi-kill
+export const MULTIKILL_LABELS = Object.freeze({
+  2: '双杀', 3: '三杀', 4: '四杀', 5: '五杀',
+});
+export const ACE_KILLS = TEAM_SIZE;     // distinct enemies one player must eliminate for an ACE
+
 export const ECONOMY = {
   START_MONEY: 800,
   MAX_MONEY: 16000,
@@ -189,6 +198,34 @@ export const DIFFICULTY = {
   fireBurstMin: 3,
   fireBurstMax: 4,
 };
+
+// Preset difficulty levels selected before a match starts. Each preset only
+// scales bot skill parameters; everything else (economy, weapons, map) is
+// identical so the rules stay consistent across levels.
+export const DIFFICULTY_PRESETS = Object.freeze({
+  recruit: {
+    id: 'recruit', name: '新兵', en: 'RECRUIT',
+    desc: 'Bot 反应更慢、瞄准更抖，适合熟悉地图与操作。',
+    reactionMul: 1.35, aimErrMul: 1.3, turnMul: 0.85, settleMul: 1.25, burstMul: 1.15,
+    nadeChance: 0.55,
+  },
+  veteran: {
+    id: 'veteran', name: '老兵', en: 'VETERAN',
+    desc: '标准 5v5 对抗强度，Bot 公平但不会手下留情。',
+    reactionMul: 1.0, aimErrMul: 1.0, turnMul: 1.0, settleMul: 1.0, burstMul: 1.0,
+    nadeChance: 0.8,
+  },
+  elite: {
+    id: 'elite', name: '精英', en: 'ELITE',
+    desc: 'Bot 反应更快、点射更短更准，会频繁使用投掷物。',
+    reactionMul: 0.78, aimErrMul: 0.78, turnMul: 1.15, settleMul: 0.8, burstMul: 0.85,
+    nadeChance: 1.0,
+  },
+});
+export const DIFFICULTY_ORDER = Object.freeze(['recruit', 'veteran', 'elite']);
+export function difficultyPreset(id) {
+  return DIFFICULTY_PRESETS[id] || DIFFICULTY_PRESETS.veteran;
+}
 
 export function fmtMoney(n) {
   return '$' + Math.max(0, Math.round(n)).toLocaleString('en-US');

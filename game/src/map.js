@@ -197,19 +197,26 @@ export function calloutAt(x, z) {
 // ---------------------------------------------------------------------------
 // Collision
 // ---------------------------------------------------------------------------
+// Circle-vs-grid test. Any part of the circle outside the grid counts as solid,
+// so the bounding-box fast reject below is exact.
 export function collidesCircle(x, z, r) {
+  if (!Number.isFinite(x) || !Number.isFinite(z) || !(r > 0)) return true;
+  refreshLuts();
   const cx0 = Math.floor((x - r) / CELL), cx1 = Math.floor((x + r) / CELL);
   const cz0 = Math.floor((z - r) / CELL), cz1 = Math.floor((z + r) / CELL);
+  if (cx0 < 0 || cz0 < 0 || cx1 >= COLS || cz1 >= ROWS) return true;
+  const r2 = r * r;
   for (let cz = cz0; cz <= cz1; cz++) {
+    const rowBase = cz * COLS;
+    const zmin = cz * CELL, zmax = zmin + CELL;
+    const qz = z < zmin ? zmin : z > zmax ? zmax : z;
+    const dz = z - qz, dz2 = dz * dz;
     for (let cx = cx0; cx <= cx1; cx++) {
-      if (!isSolidCell(cx, cz)) continue;
-      if (!inGrid(cx, cz)) return true;
+      if (!_solidLut[rowBase + cx]) continue;
       const xmin = cx * CELL, xmax = xmin + CELL;
-      const zmin = cz * CELL, zmax = zmin + CELL;
       const qx = x < xmin ? xmin : x > xmax ? xmax : x;
-      const qz = z < zmin ? zmin : z > zmax ? zmax : z;
-      const dx = x - qx, dz = z - qz;
-      if (dx * dx + dz * dz < r * r) return true;
+      const dx = x - qx;
+      if (dx * dx + dz2 < r2) return true;
     }
   }
   return false;
@@ -245,7 +252,30 @@ export function inSpawnBounds(x, z, side, margin = 0) {
 // ---------------------------------------------------------------------------
 // 3D hitscan ray casting against grid cells + floor
 // ---------------------------------------------------------------------------
+// Precomputed per-cell lookup tables keep the hot loop branch-light. The grid
+// is static after module load; `invalidateGridCache()` exists for tooling.
+let _solidLut = null, _heightLut = null;
+function refreshLuts() {
+  if (_solidLut) return;
+  _solidLut = new Uint8Array(COLS * ROWS);
+  _heightLut = new Float32Array(COLS * ROWS);
+  for (let i = 0; i < COLS * ROWS; i++) {
+    const t = grid[i];
+    _solidLut[i] = t === T.FLOOR ? 0 : 1;
+    _heightLut[i] = HEIGHT_BY_TYPE[t] ?? 0;
+  }
+}
+export function invalidateGridCache() { _solidLut = null; _heightLut = null; }
+
 export function raycastWorld(ox, oy, oz, dx, dy, dz, maxDist = 160) {
+  // Defensive guards: non-finite inputs or zero-length rays report a clean miss.
+  if (!Number.isFinite(ox + oy + oz + dx + dy + dz + maxDist)) {
+    return { hit: false, t: 0, x: 0, y: 0, z: 0, nx: 0, ny: 0, nz: 0, type: -1, kind: 'none' };
+  }
+  if (dx * dx + dy * dy + dz * dz < 1e-12 || maxDist <= 0) {
+    return { hit: false, t: 0, x: ox, y: oy, z: oz, nx: 0, ny: 0, nz: 0, type: -1, kind: 'none' };
+  }
+  refreshLuts();
   let cx = Math.floor(ox / CELL), cz = Math.floor(oz / CELL);
   const stepX = dx > 0 ? 1 : dx < 0 ? -1 : 0;
   const stepZ = dz > 0 ? 1 : dz < 0 ? -1 : 0;
@@ -263,11 +293,13 @@ export function raycastWorld(ox, oy, oz, dx, dy, dz, maxDist = 160) {
   }
 
   // Starting cell safety (e.g. camera pushed inside a low prop is still above it).
-  let type0 = cellTypeAt(cx, cz);
-  if (type0 !== T.FLOOR && oy <= cellHeight(type0)) {
+  const type0 = cellTypeAt(cx, cz);
+  if (type0 !== T.FLOOR && oy <= HEIGHT_BY_TYPE[type0]) {
     best = { hit: true, t: 0, x: ox, y: oy, z: oz, nx: -Math.sign(dx), ny: 0, nz: -Math.sign(dz), type: type0, kind: 'wall' };
   }
 
+  // Upper bound on grid traversal: a 36x28 grid can cross at most COLS+ROWS
+  // cells, so 512 iterations is ample (kept as a hard safety cap).
   for (let iter = 0; iter < 512; iter++) {
     let tNext, axis;
     if (tMaxX < tMaxZ) { tNext = tMaxX; axis = 0; } else { tNext = tMaxZ; axis = 1; }
@@ -279,9 +311,10 @@ export function raycastWorld(ox, oy, oz, dx, dy, dz, maxDist = 160) {
     if (!inGrid(cx, cz)) {
       return { hit: true, t, x: ox + dx * t, y: oy + dy * t, z: oz + dz * t, nx, ny: 0, nz, type: T.WALL, kind: 'wall' };
     }
-    const type = grid[idx(cx, cz)];
-    if (type === T.FLOOR) continue;
-    const h = cellHeight(type);
+    const ci = idx(cx, cz);
+    if (!_solidLut[ci]) continue;
+    const h = _heightLut[ci];
+    const type = grid[ci];
     const yAt = oy + dy * t;
     if (yAt <= h) {
       return { hit: true, t, x: ox + dx * t, y: yAt, z: oz + dz * t, nx, ny: 0, nz, type, kind: 'wall' };
@@ -309,13 +342,17 @@ export function losClear(x0, y0, z0, x1, y1, z1) {
 }
 
 // 2D walkability test for a circle (used for path smoothing).
+// Early-outs on the first blocked sample and reuses a fixed step budget.
 export function walkableLine(x0, z0, x1, z1, r = 0.44) {
   const dx = x1 - x0, dz = z1 - z0;
   const dist = Math.hypot(dx, dz);
+  if (dist < 1e-6) return !collidesCircle(x0, z0, r);
   const steps = Math.max(1, Math.ceil(dist / 0.25));
+  const sx = dx / steps, sz = dz / steps;
+  let x = x0, z = z0;
   for (let i = 0; i <= steps; i++) {
-    const t = i / steps;
-    if (collidesCircle(x0 + dx * t, z0 + dz * t, r)) return false;
+    if (collidesCircle(x, z, r)) return false;
+    x += sx; z += sz;
   }
   return true;
 }
@@ -327,6 +364,51 @@ const NEIGHBORS = [
   [1, 0, 1], [-1, 0, 1], [0, 1, 1], [0, -1, 1],
   [1, 1, Math.SQRT2], [1, -1, Math.SQRT2], [-1, 1, Math.SQRT2], [-1, -1, Math.SQRT2],
 ];
+
+// Binary min-heap over cell indices ordered by f-score. Replaces the linear
+// open-list scan (O(n) per pop) with O(log n) pushes/pops, which matters
+// during long repaths across the 36x28 grid.
+class MinHeap {
+  constructor(cap) { this.a = new Int32Array(cap); this.size = 0; }
+  clear() { this.size = 0; }
+  push(v, f) {
+    if (this.size >= this.a.length) {
+      // Grow geometrically: stale duplicates can push past the grid size.
+      const next = new Int32Array(this.a.length * 2);
+      next.set(this.a);
+      this.a = next;
+    }
+    let i = this.size++;
+    while (i > 0) {
+      const p = (i - 1) >> 1;
+      if (f[this.a[p]] <= f[v]) break;
+      this.a[i] = this.a[p]; i = p;
+    }
+    this.a[i] = v;
+  }
+  pop(f) {
+    const top = this.a[0];
+    const last = this.a[--this.size];
+    if (this.size > 0) {
+      let i = 0;
+      for (;;) {
+        let c = i * 2 + 1;
+        if (c >= this.size) break;
+        if (c + 1 < this.size && f[this.a[c + 1]] < f[this.a[c]]) c++;
+        if (f[last] <= f[this.a[c]]) break;
+        this.a[i] = this.a[c]; i = c;
+      }
+      this.a[i] = last;
+    }
+    return top;
+  }
+}
+// Module-level scratch buffers: A* is single-threaded and non-reentrant.
+const _heap = new MinHeap(COLS * ROWS * 2);
+const _gScore = new Float32Array(COLS * ROWS);
+const _fScore = new Float32Array(COLS * ROWS);
+const _came = new Int32Array(COLS * ROWS);
+const _closed = new Uint8Array(COLS * ROWS);
 
 export function nearestWalkableCell(cx, cz, maxRing = 8) {
   cx = Math.max(0, Math.min(COLS - 1, Math.round(cx)));
@@ -361,34 +443,28 @@ export function findPath(sx, sz, gx, gz, radius = 0.44) {
   const gc = cellOf(gx, gz);
   const gCell = nearestWalkableCell(gc.cx, gc.cz, 8);
   if (!sCell || !gCell) return [];
+  refreshLuts();
   const startI = idx(sCell.cx, sCell.cz), goalI = idx(gCell.cx, gCell.cz);
   if (startI === goalI) {
-    const p = cellCenter(gCell.cx, gCell.cz);
-    return [{ x: gx, z: gz }].filter(p2 => walkableLine(sx, sz, p2.x, p2.z, radius));
+    return walkableLine(sx, sz, gx, gz, radius) ? [{ x: gx, z: gz }] : [];
   }
-  const open = [startI];
-  const gScore = new Float32Array(COLS * ROWS).fill(Infinity);
-  const fScore = new Float32Array(COLS * ROWS).fill(Infinity);
-  const came = new Int32Array(COLS * ROWS).fill(-1);
-  const closed = new Uint8Array(COLS * ROWS);
-  gScore[startI] = 0;
+  _heap.clear();
+  _gScore.fill(Infinity); _fScore.fill(Infinity); _came.fill(-1); _closed.fill(0);
+  _gScore[startI] = 0;
   const gx0 = gCell.cx, gz0 = gCell.cz;
   const h = (i) => {
     const x = i % COLS, z = (i / COLS) | 0;
     const ax = Math.abs(x - gx0), az = Math.abs(z - gz0);
     return Math.max(ax, az) + (Math.SQRT2 - 1) * Math.min(ax, az);
   };
-  fScore[startI] = h(startI);
+  _fScore[startI] = h(startI);
+  _heap.push(startI, _fScore);
   let found = false;
-  while (open.length) {
-    let bi = 0;
-    for (let i = 1; i < open.length; i++) if (fScore[open[i]] < fScore[open[bi]]) bi = i;
-    const cur = open[bi];
-    open[bi] = open[open.length - 1];
-    open.pop();
+  while (_heap.size > 0) {
+    const cur = _heap.pop(_fScore);
+    if (_closed[cur]) continue;
     if (cur === goalI) { found = true; break; }
-    if (closed[cur]) continue;
-    closed[cur] = 1;
+    _closed[cur] = 1;
     const cx = cur % COLS, cz = (cur / COLS) | 0;
     for (const [dx, dz, cost] of NEIGHBORS) {
       const nx = cx + dx, nz = cz + dz;
@@ -397,24 +473,25 @@ export function findPath(sx, sz, gx, gz, radius = 0.44) {
         if (isSolidCell(cx + dx, cz) || isSolidCell(cx, cz + dz)) continue;
       }
       const ni = idx(nx, nz);
-      if (closed[ni]) continue;
-      const tentative = gScore[cur] + cost;
-      if (tentative < gScore[ni] - 1e-6) {
-        came[ni] = cur;
-        gScore[ni] = tentative;
-        fScore[ni] = tentative + h(ni);
-        open.push(ni);
+      if (_closed[ni]) continue;
+      const tentative = _gScore[cur] + cost;
+      if (tentative < _gScore[ni] - 1e-6) {
+        _came[ni] = cur;
+        _gScore[ni] = tentative;
+        _fScore[ni] = tentative + h(ni);
+        _heap.push(ni, _fScore);
       }
     }
   }
   if (!found) return [];
   const cells = [];
   let cur = goalI;
-  while (cur !== startI) {
+  let guard = 0;
+  while (cur !== startI && cur !== -1 && guard++ <= COLS * ROWS) {
     cells.push(cur);
-    cur = came[cur];
-    if (cur === -1) return [];
+    cur = _came[cur];
   }
+  if (cur !== startI) return [];
   cells.reverse();
   const raw = cells.map(i => cellCenter(i % COLS, (i / COLS) | 0));
 
@@ -432,6 +509,8 @@ export function findPath(sx, sz, gx, gz, radius = 0.44) {
   }
 
   // String pulling: skip waypoints when a direct walkable line exists.
+  // Scans from the farthest candidate downward so each jump skips as many
+  // intermediate cells as possible (same result as before, fewer allocations).
   const pts = [{ x: sx, z: sz }, ...raw];
   const out = [];
   let i = 0;
